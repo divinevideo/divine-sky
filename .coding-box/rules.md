@@ -16,7 +16,7 @@
 - Rust workspace using `Cargo.lock` and native PostgreSQL client headers (`libpq-dev` and `pkg-config` are preinstalled in the Rust stack image).
 - Phase-1 baseline seeding runs `cargo fetch --locked` into `/opt/cargo-home`.
 - Phase-2 coder turns and declared checks run offline (`enableInternet: false`, `CARGO_NET_OFFLINE=true`) with an ephemeral loopback PostgreSQL instance exposed via `DATABASE_URL`, `TEST_DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, and `PGDATABASE`.
-- Always pass `--offline` to Cargo commands inside Coding-Box so Cargo resolves crates strictly from the seeded cache.
+- Pass `--offline` to `cargo build`, `cargo check`, `cargo clippy`, and `cargo test` inside Coding-Box (`cargo fmt` does not accept `--offline`).
 - Do not invoke `cargo llvm-cov`, `scripts/check-coverage-thresholds.sh` (which runs `git fetch`), or Docker build commands inside Coding-Box checks; they require network access or extra tooling outside the offline container.
 
 ## Verification Order and Fail-Fast Expectations
@@ -31,6 +31,5 @@ While iterating, narrow to the affected crate (`cargo test -p divine-atbridge --
 ## Protected Files and Change Boundaries
 
 - Never edit protected config, migration, or script files (`Cargo.toml`, `Cargo.lock`, `.coverage-thresholds.json`, `migrations/**`, `scripts/test-workspace.sh`, `scripts/check-coverage-thresholds.sh`) to weaken or silence a check; explain any necessary edit in the pull request summary.
-- Adding new unit or integration tests inside crate `src/` modules or new test files is encouraged and is not blocked by `protectedTestPaths`.
-- Keep changes scoped to the issue and avoid editing `.github/workflows/**`, `.coding-box.json`, Dockerfiles, or deployment manifests unless explicitly requested.
-- Follow Conventional Commit titles (`feat:`, `fix:`, `chore:`, `refactor:`, `test:`, `docs:`) because `.github/workflows/semantic_pr.yml` enforces semantic pull request titles in CI.
+- Adding new unit or integration tests inside crate `src/` modules or new test files is encouraged and does not trigger the Oracle Wall modification warning.
+- Keep changes scoped to the issue and avoid editing Dockerfiles or deployment manifests unless explicitly requested.

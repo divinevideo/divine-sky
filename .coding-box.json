@@ -27,7 +27,10 @@
       "paths": [
         "crates/**",
         "migrations/**",
-        "scripts/**"
+        "scripts/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".coverage-thresholds.json"
       ],
       "description": "Rust workspace layout, Postgres/libpq offline check setup, and protected files for divine-sky."
     }
