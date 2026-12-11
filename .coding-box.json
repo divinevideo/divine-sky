@@ -1,0 +1,46 @@
+{
+  "stack": "rust",
+  "instance": "standard-4",
+  "lockfiles": [
+    "Cargo.lock"
+  ],
+  "installCommand": "cargo fetch --locked",
+  "services": [
+    "postgres"
+  ],
+  "checks": [
+    {
+      "name": "check",
+      "command": "cargo check --workspace --offline",
+      "timeoutMs": 600000
+    },
+    {
+      "name": "test",
+      "command": "cargo test --workspace --offline",
+      "kind": "unit",
+      "timeoutMs": 600000
+    }
+  ],
+  "rules": [
+    {
+      "path": ".coding-box/rules.md",
+      "paths": [
+        "crates/**",
+        "migrations/**",
+        "scripts/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".coverage-thresholds.json"
+      ],
+      "description": "Rust workspace layout, Postgres/libpq offline check setup, and protected files for divine-sky."
+    }
+  ],
+  "protectedTestPaths": [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".coverage-thresholds.json",
+    "migrations/**",
+    "scripts/test-workspace.sh",
+    "scripts/check-coverage-thresholds.sh"
+  ]
+}
