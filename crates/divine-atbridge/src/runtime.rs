@@ -124,11 +124,7 @@ fn handle_rest_ingest_outcome(
     match outcome {
         Ok(outcome) => {
             if health.is_component_degraded(RuntimeComponent::RestIngest) {
-                tracing::info!(
-                    source = %source_name,
-                    %rest_url,
-                    "REST ingest recovered after upstream failures"
-                );
+                tracing::info!(source = %source_name, %rest_url, "REST ingest recovered after upstream failures");
             }
             if outcome.cold_start_seeded {
                 tracing::info!(source = %source_name, "seeded REST ingest cursor (cold start)");
@@ -974,14 +970,7 @@ where
     let rest_ingest_limit = config.relay_rest_limit.clamp(1, MAX_RELAY_REST_LIMIT);
     const REST_INGEST_MAX_PAGES: usize = 5;
 
-    tracing::info!(
-        rest_url = %config.relay_rest_url,
-        source = %config.relay_source_name,
-        poll_interval_secs = config.relay_poll_interval_secs,
-        rest_timeout_secs = config.relay_rest_timeout_secs,
-        rest_limit = rest_ingest_limit,
-        "starting REST live-ingest poll loop"
-    );
+    tracing::info!(rest_url = %config.relay_rest_url, source = %config.relay_source_name, poll_interval_secs = config.relay_poll_interval_secs, rest_timeout_secs = config.relay_rest_timeout_secs, rest_limit = rest_ingest_limit, "starting REST live-ingest poll loop");
 
     let poll_interval = Duration::from_secs(config.relay_poll_interval_secs.max(1));
     let ticker = delay_interval(poll_interval);
@@ -1407,9 +1396,7 @@ mod tests {
                 let count = times.len();
                 drop(times);
                 if count == 3 {
-                    if let Some(tx) = shutdown_tx.take() {
-                        let _ = tx.send(());
-                    }
+                    let _ = shutdown_tx.take().expect("shutdown sender").send(());
                 }
                 async move {
                     if count == 1 {
