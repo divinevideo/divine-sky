@@ -3,6 +3,8 @@
 // guard is a plain marker lock (no data), so holding it across await is safe.
 #![allow(clippy::await_holding_lock)]
 
+mod common;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -112,8 +114,10 @@ fn execute_batch(conn: &mut PgConnection, sql: &str) {
 }
 
 fn reset_database(database_url: &str) {
+    let expected_db = common::assert_disposable_local_test_database(database_url);
     let mut conn =
         PgConnection::establish(database_url).expect("test database should be reachable");
+    common::assert_connected_test_database(&mut conn, &expected_db);
     execute_batch(
         &mut conn,
         include_str!("../../../migrations/001_bridge_tables/down.sql"),
@@ -1036,12 +1040,57 @@ struct BackendPidRow {
     pid: i32,
 }
 
+#[derive(diesel::QueryableByName)]
+struct TerminateBackendRow {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    terminated: bool,
+}
+
+#[test]
+fn disposable_local_test_database_guard_rejects_non_local_and_non_test_targets() {
+    assert_eq!(
+        common::validate_disposable_local_test_database_url(
+            "postgres://127.0.0.1:5432/divine_bridge"
+        ),
+        Ok("divine_bridge".to_string())
+    );
+    assert_eq!(
+        common::validate_disposable_local_test_database_url("postgres://[::1]:5432/divine_bridge"),
+        Ok("divine_bridge".to_string())
+    );
+    assert_eq!(
+        common::validate_disposable_local_test_database_url(
+            "postgresql://localhost:5432/atbridge_local_test"
+        ),
+        Ok("atbridge_local_test".to_string())
+    );
+
+    for rejected in [
+        "postgres://10.0.0.5:5432/divine_bridge",
+        "postgres://db.example.com:5432/divine_bridge",
+        "postgres://127.0.0.1:5432/divine_bridge?host=prod.internal",
+        "postgres://127.0.0.1:5432/divine_bridge?hostaddr=10.0.0.5",
+        "postgres://127.0.0.1:5432/divine_bridge?service=prod",
+        "postgres://127.0.0.1:5432/divine_bridge?dbname=production",
+        "postgres://127.0.0.1:5432/production",
+        "postgres://127.0.0.1:5432/divine_staging",
+        "postgres://127.0.0.1:5432/keycast",
+        "postgres://127.0.0.1:5432/postgres",
+    ] {
+        assert!(
+            common::validate_disposable_local_test_database_url(rejected).is_err(),
+            "expected test DB guard to reject {rejected}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn pooled_runtime_recovers_after_postgres_backend_termination() {
     let _guard = test_db_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let database_url = test_database_url();
+    let expected_db = common::assert_disposable_local_test_database(&database_url);
     reset_database(&database_url);
 
     // Single-slot pool guarantees the next checkout hits the terminated backend
@@ -1071,15 +1120,27 @@ async fn pooled_runtime_recovers_after_postgres_backend_termination() {
             .pid
     };
 
-    // Simulate a Cloud SQL restart / network drop by terminating the pooled backend
-    // synchronously (waiting up to 5s for backend exit before resuming).
+    // Simulate a Cloud SQL restart / network drop by terminating only this test
+    // pool's backend in the verified local test database, waiting up to 5s for
+    // backend exit and asserting Postgres reports terminated = true.
     {
         let mut admin =
             PgConnection::establish(&database_url).expect("admin connection should succeed");
-        diesel::sql_query("SELECT pg_terminate_backend($1, 5000)")
-            .bind::<diesel::sql_types::Int4, _>(pid)
-            .execute(&mut admin)
-            .expect("pg_terminate_backend should succeed");
+        common::assert_connected_test_database(&mut admin, &expected_db);
+        let row = diesel::sql_query(
+            "SELECT pg_terminate_backend(pid, 5000) AS terminated
+             FROM pg_stat_activity
+             WHERE pid = $1
+               AND datname = current_database()
+               AND pid <> pg_backend_pid()",
+        )
+        .bind::<diesel::sql_types::Int4, _>(pid)
+        .get_result::<TerminateBackendRow>(&mut admin)
+        .expect("test backend PID should be active in the local test database");
+        assert!(
+            row.terminated,
+            "expected test backend PID {pid} to terminate before reconnection check"
+        );
     }
 
     let account_store = DbAccountStore::new(pool.clone());
@@ -1089,6 +1150,20 @@ async fn pooled_runtime_recovers_after_postgres_backend_termination() {
         .expect("pooled account lookup should reconnect after backend termination")
         .expect("linked account should be found");
     assert_eq!(link.did, did);
+
+    let reconnected_pid = {
+        let mut conn = pool
+            .get()
+            .expect("reconnected pool checkout should succeed");
+        diesel::sql_query("SELECT pg_backend_pid() AS pid")
+            .get_result::<BackendPidRow>(&mut conn)
+            .expect("reconnected backend pid lookup should succeed")
+            .pid
+    };
+    assert_ne!(
+        reconnected_pid, pid,
+        "reconnected single-slot pool should use a new Postgres backend PID"
+    );
 
     let session_provider = DbSessionProvider::new(pool.clone());
     session_provider
@@ -1221,35 +1296,43 @@ async fn pooled_runtime_recovers_after_postgres_backend_termination() {
     assert_eq!(offset.last_event_id, skipped_event.id);
 }
 
-struct SlowPublisher {
-    delay: Duration,
-    observed_leases: Option<(SharedConnection, String, Arc<Mutex<Vec<DateTime<Utc>>>>)>,
+enum HeartbeatPublishMode {
+    WaitForLeaseExtension {
+        pool: SharedConnection,
+        event_id: String,
+        observed_leases: Arc<Mutex<Vec<DateTime<Utc>>>>,
+    },
+    WaitForLeaseSteal {
+        entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        stolen_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        post_steal_heartbeat_wait: Duration,
+    },
 }
 
-impl SlowPublisher {
-    fn record_lease(&self) {
-        if let Some((pool, event_id, observed)) = &self.observed_leases {
-            let mut conn = pool.get().unwrap();
-            if let Some(lease) = get_publish_job(&mut conn, event_id)
-                .unwrap()
-                .and_then(|job| job.lease_expires_at)
-            {
-                observed.lock().unwrap().push(lease);
-            }
-        }
+struct HeartbeatTestPublisher {
+    mode: HeartbeatPublishMode,
+}
+
+impl HeartbeatTestPublisher {
+    fn current_lease(pool: &SharedConnection, event_id: &str) -> DateTime<Utc> {
+        let mut conn = pool.get().expect("test pool checkout should succeed");
+        get_publish_job(&mut conn, event_id)
+            .expect("publish job query should succeed")
+            .expect("in-progress publish job should exist")
+            .lease_expires_at
+            .expect("in-progress publish job should have lease_expires_at")
     }
 }
 
 #[async_trait]
-impl PdsPublisher for SlowPublisher {
+impl PdsPublisher for HeartbeatTestPublisher {
     async fn create_record(
         &self,
         did: &str,
         collection: &str,
         _record: &serde_json::Value,
     ) -> Result<String> {
-        tokio::time::sleep(self.delay).await;
-        Ok(format!("at://{did}/{collection}/slow-rkey"))
+        Ok(format!("at://{did}/{collection}/heartbeat-rkey"))
     }
 
     async fn put_record(
@@ -1259,9 +1342,47 @@ impl PdsPublisher for SlowPublisher {
         rkey: &str,
         _record: &serde_json::Value,
     ) -> Result<String> {
-        self.record_lease();
-        tokio::time::sleep(self.delay).await;
-        self.record_lease();
+        match &self.mode {
+            HeartbeatPublishMode::WaitForLeaseExtension {
+                pool,
+                event_id,
+                observed_leases,
+            } => {
+                let initial_lease = Self::current_lease(pool, event_id);
+                observed_leases.lock().unwrap().push(initial_lease);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let current = Self::current_lease(pool, event_id);
+                    if current > initial_lease {
+                        observed_leases.lock().unwrap().push(current);
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "heartbeat did not extend lease_expires_at past {initial_lease}"
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            HeartbeatPublishMode::WaitForLeaseSteal {
+                entered_tx,
+                stolen_rx,
+                post_steal_heartbeat_wait,
+            } => {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = stolen_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("stolen_rx should be available");
+                rx.await
+                    .expect("stealer task should confirm lease_owner change");
+                tokio::time::sleep(*post_steal_heartbeat_wait).await;
+            }
+        }
         Ok(format!("at://{did}/{collection}/{rkey}"))
     }
 
@@ -1298,13 +1419,12 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
         DbRecordStore::new(connection.clone()),
         NoopBlobFetcher,
         NoopBlobUploader,
-        SlowPublisher {
-            delay: Duration::from_millis(80),
-            observed_leases: Some((
-                connection.clone(),
-                event.id.clone(),
-                Arc::clone(&observed_leases),
-            )),
+        HeartbeatTestPublisher {
+            mode: HeartbeatPublishMode::WaitForLeaseExtension {
+                pool: connection.clone(),
+                event_id: event.id.clone(),
+                observed_leases: Arc::clone(&observed_leases),
+            },
         },
     );
 
@@ -1351,48 +1471,67 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
             "heartbeat-lost.divine.video",
         );
     }
-    enqueue_live_event(&connection, "heartbeat-source", &pipeline, &stolen_event)
-        .await
-        .expect("second profile event should enqueue");
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stolen_tx, stolen_rx) = tokio::sync::oneshot::channel::<()>();
+    let steal_pipeline = BridgePipeline::new(
+        DbAccountStore::new(connection.clone()),
+        DbRecordStore::new(connection.clone()),
+        NoopBlobFetcher,
+        NoopBlobUploader,
+        HeartbeatTestPublisher {
+            mode: HeartbeatPublishMode::WaitForLeaseSteal {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                stolen_rx: Mutex::new(Some(stolen_rx)),
+                post_steal_heartbeat_wait: Duration::from_millis(40),
+            },
+        },
+    );
+    enqueue_live_event(
+        &connection,
+        "heartbeat-source",
+        &steal_pipeline,
+        &stolen_event,
+    )
+    .await
+    .expect("second profile event should enqueue");
     let stealer_pool = connection.clone();
     let stolen_id = stolen_event.id.clone();
     let stealer = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let stolen = {
-                let mut conn = stealer_pool.get().unwrap();
-                diesel::sql_query(
-                    "WITH writer_fence AS MATERIALIZED (
-                        SELECT set_config('divine_sky.writer_epoch', '2', true)
-                     )
-                     UPDATE publish_jobs
-                     SET lease_owner = 'other-worker'
-                     FROM writer_fence
-                     WHERE nostr_event_id = $1
-                       AND state = 'in_progress'
-                       AND lease_owner <> 'other-worker'",
-                )
-                .bind::<diesel::sql_types::Text, _>(&stolen_id)
-                .execute(&mut conn)
-                .unwrap()
-            };
-            if stolen > 0 || tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        entered_rx
+            .await
+            .expect("publish should signal once job is in_progress");
+        let mut conn = stealer_pool.get().unwrap();
+        let stolen = diesel::sql_query(
+            "WITH writer_fence AS MATERIALIZED (
+                SELECT set_config('divine_sky.writer_epoch', '2', true)
+             )
+             UPDATE publish_jobs
+             SET lease_owner = 'other-worker'
+             FROM writer_fence
+             WHERE nostr_event_id = $1
+               AND state = 'in_progress'
+               AND lease_owner <> 'other-worker'",
+        )
+        .bind::<diesel::sql_types::Text, _>(&stolen_id)
+        .execute(&mut conn)
+        .unwrap();
+        assert_eq!(
+            stolen, 1,
+            "stealer should take ownership of in-progress job"
+        );
+        let _ = stolen_tx.send(());
     });
 
     let lost_err = run_publish_worker_once_with_heartbeat(
         &connection,
-        &pipeline,
+        &steal_pipeline,
         divine_bridge_types::PublishJobSource::Live,
         "heartbeat-worker-lost",
         Duration::from_millis(15),
     )
     .await
     .expect_err("losing lease mid-publish should reject completion write");
-    let _ = stealer.await;
+    stealer.await.expect("stealer task should succeed");
     assert!(lost_err.to_string().contains("lease lost"));
 }
 
@@ -1404,13 +1543,29 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
     let database_url = test_database_url();
     reset_database(&database_url);
 
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let seed_event = make_video_event(
+        &keypair,
+        1_700_200_200,
+        "https://blossom.example/service-seed.mp4",
+        &"e".repeat(64),
+    );
+
     let mut server = mockito::Server::new_async().await;
     let mock = server
         .mock("GET", "/videos/events")
         .match_query(mockito::Matcher::Any)
         .with_status(200)
         .with_header("content-type", "application/json")
-        .with_body(r#"{"videos":[],"next_cursor":null,"has_more":false}"#)
+        .with_body(
+            json!({
+                "videos": [{ "event": seed_event }],
+                "next_cursor": null,
+                "has_more": false
+            })
+            .to_string(),
+        )
         .expect_at_least(2)
         .create_async()
         .await;
@@ -1441,6 +1596,7 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
     };
 
     let pool = shared_connection(&database_url);
+    let verify_pool = pool.clone();
     let health = RuntimeHealthState::new();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let service_health = health.clone();
@@ -1451,7 +1607,9 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
         .await
     });
 
-    // Wait deterministically until all four loops have completed at least one tick.
+    // Wait deterministically until all four loops have completed at least one tick
+    // AND REST ingest has persisted the seeded cursor in Postgres while the service
+    // task remains alive.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let components = [
         RuntimeComponent::RestIngest,
@@ -1459,22 +1617,58 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
         RuntimeComponent::BackfillWorker,
         RuntimeComponent::BackfillPlanner,
     ];
-    while !components
-        .iter()
-        .all(|&component| health.component_success_count(component) >= 1)
-    {
+    loop {
+        if handle.is_finished() {
+            let early = handle.await;
+            panic!("service task exited prematurely before shutdown: {early:?}");
+        }
+        let all_loops_succeeded = components
+            .iter()
+            .all(|&component| health.component_success_count(component) >= 1);
+        let cursor_seeded = {
+            let mut conn = verify_pool
+                .get()
+                .expect("verification pool checkout should succeed");
+            get_ingest_offset(&mut conn, "service-smoke-source")
+                .expect("offset query should succeed")
+                .is_some_and(|offset| offset.last_event_id == seed_event.id)
+        };
+        if all_loops_succeeded && cursor_seeded && mock.matched_async().await {
+            break;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "all four pooled runtime loops should complete at least one successful iteration"
+            "all four pooled runtime loops and REST ingest poll should complete while service is alive"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     assert!(
+        !handle.is_finished(),
+        "service task should still be running after completing loops and ingest poll"
+    );
+    assert!(
+        mock.matched_async().await,
+        "REST ingest poll should have succeeded while service task is alive"
+    );
+    {
+        let mut conn = verify_pool
+            .get()
+            .expect("verification pool checkout should succeed");
+        let offset = get_ingest_offset(&mut conn, "service-smoke-source")
+            .expect("offset query should succeed")
+            .expect("REST ingest should have persisted cursor while service is alive");
+        assert_eq!(offset.last_event_id, seed_event.id);
+    }
+    assert!(
         health.is_ready(),
         "pooled runtime loops should remain ready"
     );
     for component in components {
+        assert!(
+            health.component_success_count(component) >= 1,
+            "component {component:?} should have completed at least one iteration"
+        );
         assert_eq!(
             health.component_consecutive_failures(component),
             0,

@@ -3,6 +3,8 @@
 // guard is a plain marker lock (no data), so holding it across await is safe.
 #![allow(clippy::await_holding_lock)]
 
+mod common;
+
 use std::fs;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -113,8 +115,10 @@ fn execute_batch(conn: &mut PgConnection, sql: &str) {
 }
 
 fn reset_database(database_url: &str) {
+    let expected_db = common::assert_disposable_local_test_database(database_url);
     let mut conn =
         PgConnection::establish(database_url).expect("test database should be reachable");
+    common::assert_connected_test_database(&mut conn, &expected_db);
     execute_batch(
         &mut conn,
         include_str!("../../../migrations/001_bridge_tables/down.sql"),
