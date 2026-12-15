@@ -1303,7 +1303,17 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
     ));
 
     // Also verify the heartbeat loop stops cleanly when another worker takes the lease.
-    let stolen_event = make_profile_event(&keypair, 1_700_200_101, "Lost Lease User");
+    let stolen_keypair = Keypair::new(&secp, &mut OsRng);
+    let stolen_event = make_profile_event(&stolen_keypair, 1_700_200_101, "Lost Lease User");
+    {
+        let mut conn = connection.get().unwrap();
+        insert_ready_account(
+            &mut conn,
+            &stolen_event.pubkey,
+            "did:plc:heartbeat-lost",
+            "heartbeat-lost.divine.video",
+        );
+    }
     enqueue_live_event(&connection, "heartbeat-source", &pipeline, &stolen_event)
         .await
         .expect("second profile event should enqueue");
@@ -1315,8 +1325,15 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
             let stolen = {
                 let mut conn = stealer_pool.get().unwrap();
                 diesel::sql_query(
-                    "UPDATE publish_jobs SET lease_owner = 'other-worker'
-                     WHERE nostr_event_id = $1 AND state = 'in_progress' AND lease_owner <> 'other-worker'",
+                    "WITH writer_fence AS MATERIALIZED (
+                        SELECT set_config('divine_sky.writer_epoch', '2', true)
+                     )
+                     UPDATE publish_jobs
+                     SET lease_owner = 'other-worker'
+                     FROM writer_fence
+                     WHERE nostr_event_id = $1
+                       AND state = 'in_progress'
+                       AND lease_owner <> 'other-worker'",
                 )
                 .bind::<diesel::sql_types::Text, _>(&stolen_id)
                 .execute(&mut conn)
