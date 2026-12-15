@@ -1574,6 +1574,8 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
         relay_url: "wss://relay.example.com".to_string(),
         relay_rest_url: server.url(),
         relay_poll_interval_secs: 1,
+        relay_rest_timeout_secs: 20,
+        relay_rest_limit: 50,
         pds_url: "http://127.0.0.1:1".to_string(),
         pds_auth_token: "test-token".to_string(),
         blossom_url: "http://127.0.0.1:1".to_string(),
@@ -1694,6 +1696,8 @@ async fn run_service_with_state_returns_error_for_unreachable_database() {
         relay_url: "wss://relay.example.com".to_string(),
         relay_rest_url: "http://127.0.0.1:1".to_string(),
         relay_poll_interval_secs: 1,
+        relay_rest_timeout_secs: 20,
+        relay_rest_limit: 100,
         pds_url: "http://127.0.0.1:1".to_string(),
         pds_auth_token: "test-token".to_string(),
         blossom_url: "http://127.0.0.1:1".to_string(),
@@ -1719,4 +1723,178 @@ async fn run_service_with_state_returns_error_for_unreachable_database() {
         .await
         .expect_err("unreachable database should fail startup pool build");
     assert!(err.to_string().contains("connection pool"));
+}
+
+#[tokio::test]
+async fn watchdog_reuses_pool_recovers_after_disconnect_and_records_failures() {
+    let _guard = test_db_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    let health = RuntimeHealthState::new();
+    divine_atbridge::health::run_watchdog_once(database_url.clone(), health.clone())
+        .await
+        .expect("single watchdog poll should succeed");
+    assert_eq!(health.watchdog_metrics().expired_leases, 0);
+    assert_eq!(health.watchdog_metrics().failed_backfills, 0);
+    assert_eq!(health.watchdog_consecutive_failures(), 0);
+
+    // Seed a failed backfill row so tick 1 builds the cached pool and observes 1.
+    {
+        let mut conn = PgConnection::establish(&database_url).expect("db connect");
+        insert_ready_account(
+            &mut conn,
+            "watchdog_pubkey_1",
+            "did:plc:watchdog1",
+            "watchdog.divine.video",
+        );
+        diesel::sql_query(
+            "UPDATE account_links SET publish_backfill_state = 'failed' \
+             WHERE nostr_pubkey = 'watchdog_pubkey_1'",
+        )
+        .execute(&mut conn)
+        .expect("mark backfill failed");
+    }
+
+    // Exercise spawn_watchdog on a long interval so tick 1 finishes and the
+    // task parks on the timer before abort, leaving no in-flight libpq work.
+    let spawn_health = RuntimeHealthState::new();
+    let spawn_handle = divine_atbridge::health::spawn_watchdog(
+        database_url.clone(),
+        spawn_health.clone(),
+        Duration::from_secs(60),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while spawn_health.watchdog_metrics().failed_backfills != 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "spawn_watchdog tick 1 should observe failed_backfills=1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    spawn_handle.abort();
+    let _ = spawn_handle.await;
+
+    // Run the watchdog loop with graceful shutdown to verify cached pool reuse
+    // and reconnect after Postgres terminates the idle backend.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(divine_atbridge::health::run_watchdog_loop_until(
+        database_url.clone(),
+        health.clone(),
+        Duration::from_millis(20),
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while health.watchdog_metrics().failed_backfills != 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watchdog loop tick 1 should observe failed_backfills=1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Mutate DB state and wait deterministically for tick 2+ to observe 0 via
+    // the cached pool.
+    {
+        let mut conn = PgConnection::establish(&database_url).expect("db connect");
+        diesel::sql_query(
+            "UPDATE account_links SET publish_backfill_state = 'completed' \
+             WHERE nostr_pubkey = 'watchdog_pubkey_1'",
+        )
+        .execute(&mut conn)
+        .expect("mark backfill completed");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while health.watchdog_metrics().failed_backfills != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watchdog loop should reuse cached pool to observe failed_backfills=0"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Terminate the watchdog's idle Postgres backend and flip the row back to
+    // failed to prove the cached pool transparently reconnects.
+    {
+        #[derive(diesel::QueryableByName)]
+        struct TerminatedCountRow {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            terminated: i64,
+        }
+
+        let mut conn = PgConnection::establish(&database_url).expect("db connect");
+        let row: TerminatedCountRow = diesel::sql_query(
+            "SELECT COUNT(*) FILTER (WHERE terminated) AS terminated \
+             FROM (SELECT pg_terminate_backend(pid) AS terminated \
+                   FROM pg_stat_activity \
+                   WHERE datname = current_database() AND pid <> pg_backend_pid()) t",
+        )
+        .get_result(&mut conn)
+        .expect("terminate sibling backends");
+        assert!(
+            row.terminated >= 1,
+            "expected at least one watchdog backend to be terminated"
+        );
+        diesel::sql_query(
+            "UPDATE account_links SET publish_backfill_state = 'failed' \
+             WHERE nostr_pubkey = 'watchdog_pubkey_1'",
+        )
+        .execute(&mut conn)
+        .expect("mark backfill failed again");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while health.watchdog_metrics().failed_backfills != 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cached watchdog pool should reconnect after backend termination"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = shutdown_tx.send(());
+    handle
+        .await
+        .expect("watchdog loop should shut down cleanly");
+
+    // Deterministically verify unreachable-DB error handling in both
+    // run_watchdog_once and the watchdog loop without leaving an in-flight
+    // libpq connect during process teardown.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let unreachable_url = format!("postgres://127.0.0.1:{}/divine_bridge", addr.port());
+
+    let bad_health = RuntimeHealthState::new();
+    let err =
+        divine_atbridge::health::run_watchdog_once(unreachable_url.clone(), bad_health.clone())
+            .await
+            .expect_err("run_watchdog_once should fail on unreachable database");
+    assert!(err.to_string().contains("watchdog"));
+
+    let (bad_shutdown_tx, bad_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let bad_handle = tokio::spawn(divine_atbridge::health::run_watchdog_loop_until(
+        unreachable_url,
+        bad_health.clone(),
+        Duration::from_secs(60),
+        async move {
+            let _ = bad_shutdown_rx.await;
+        },
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while bad_health.watchdog_consecutive_failures() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watchdog loop should record poll failure on unreachable database"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bad_health.is_ready(),
+        "watchdog failure must not break readiness"
+    );
+    let _ = bad_shutdown_tx.send(());
+    bad_handle
+        .await
+        .expect("unreachable-DB watchdog loop should shut down cleanly");
 }

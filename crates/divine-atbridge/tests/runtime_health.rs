@@ -1,8 +1,11 @@
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
-use divine_atbridge::health::{app, app_with_runtime_state, RuntimeComponent, RuntimeHealthState};
+use divine_atbridge::health::{
+    app, app_with_runtime_state, RuntimeComponent, RuntimeHealthState, WatchdogMetrics,
+};
+use serde_json::Value;
 use tower::util::ServiceExt;
 
 #[tokio::test]
@@ -272,4 +275,105 @@ fn atbridge_retry_delay_scales_independently_per_component() {
         runtime.next_component_retry_delay(RuntimeComponent::LiveWorker),
         Duration::from_secs(2)
     );
+}
+
+#[tokio::test]
+async fn atbridge_rest_ingest_degradation_keeps_pod_ready_and_surfaces_on_metrics() {
+    let runtime = RuntimeHealthState::new();
+    let app = app_with_runtime_state(runtime.clone());
+
+    // Fresh state should report ready=true and rest_ingest_degraded=false.
+    let initial_metrics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial_metrics_resp.status(), StatusCode::OK);
+    let initial_body: Value = serde_json::from_slice(
+        &to_bytes(initial_metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .expect("/metrics should return JSON");
+    assert_eq!(initial_body["expired_leases"], 0);
+    assert_eq!(initial_body["failed_backfills"], 0);
+    assert_eq!(initial_body["ready"], true);
+    assert_eq!(initial_body["rest_ingest_degraded"], false);
+    assert_eq!(initial_body["rest_ingest_consecutive_failures"], 0);
+
+    runtime.record_watchdog(WatchdogMetrics {
+        expired_leases: 2,
+        failed_backfills: 1,
+    });
+
+    for _ in 0..3 {
+        runtime.record_component_failure(RuntimeComponent::RestIngest, "upstream 20s timeout");
+    }
+
+    let ready_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ready_resp.status(),
+        StatusCode::OK,
+        "upstream REST ingest failures must not pull the sole pod out of Service endpoints"
+    );
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .expect("/metrics should return JSON");
+    assert_eq!(body["expired_leases"], 2);
+    assert_eq!(body["failed_backfills"], 1);
+    assert_eq!(body["ready"], true);
+    assert_eq!(body["rest_ingest_degraded"], true);
+    assert_eq!(body["rest_ingest_consecutive_failures"], 3);
+
+    runtime.record_component_success(RuntimeComponent::RestIngest);
+    for _ in 0..3 {
+        runtime.record_component_failure(RuntimeComponent::LiveWorker, "db error");
+    }
+    let degraded_metrics = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let degraded: Value = serde_json::from_slice(
+        &to_bytes(degraded_metrics.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .expect("/metrics should return JSON");
+    assert_eq!(degraded["ready"], false);
+    assert_eq!(degraded["rest_ingest_degraded"], false);
+    assert_eq!(degraded["rest_ingest_consecutive_failures"], 0);
 }

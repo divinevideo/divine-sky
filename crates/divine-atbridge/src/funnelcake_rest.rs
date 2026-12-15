@@ -31,9 +31,13 @@ pub struct FunnelcakeRestClient {
 
 impl FunnelcakeRestClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::with_timeout(base_url, Duration::from_secs(20))
+    }
+
+    pub fn with_timeout(base_url: impl Into<String>, timeout: Duration) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
+            .timeout(timeout.max(Duration::from_secs(1)))
             .build()
             .expect("reqwest client builder should succeed");
         Self {
@@ -217,7 +221,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = FunnelcakeRestClient::new(server.url());
+        let client = FunnelcakeRestClient::with_timeout(server.url(), Duration::from_secs(30));
         let page = client
             .fetch_video_events(34235, None, 100)
             .await

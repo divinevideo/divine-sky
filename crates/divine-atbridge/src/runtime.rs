@@ -21,8 +21,10 @@ use divine_bridge_db::{
 use divine_bridge_types::{NostrEvent, PublishJobSource, PublishState, RecordStatus};
 
 use crate::backfill_planner::{BackfillPlanner, BackfillRelayConnector};
-use crate::config::BridgeConfig;
-use crate::config::{DEFAULT_BACKFILL_BATCH_SIZE, DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS};
+use crate::config::{
+    BridgeConfig, DEFAULT_BACKFILL_BATCH_SIZE, DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS,
+    MAX_RELAY_REST_LIMIT,
+};
 use crate::health::{RuntimeComponent, RuntimeHealthState};
 use crate::nostr_consumer::WebSocketRelayConnection;
 use crate::pipeline::{
@@ -102,14 +104,32 @@ fn handle_backfill_planner_outcome(health: &RuntimeHealthState, outcome: Result<
     }
 }
 
+const REST_INGEST_MAX_BACKOFF_SECS: u64 = 60;
+
+fn rest_ingest_retry_delay(poll_interval: Duration, consecutive_failures: u32) -> Duration {
+    let base = poll_interval.max(Duration::from_secs(1));
+    let max_delay = base.max(Duration::from_secs(REST_INGEST_MAX_BACKOFF_SECS));
+    let shift = consecutive_failures.clamp(1, 6);
+    let multiplier = 1u32 << shift;
+    base.saturating_mul(multiplier).min(max_delay)
+}
+
 fn handle_rest_ingest_outcome(
     source_name: &str,
     rest_url: &str,
+    poll_interval: Duration,
     health: &RuntimeHealthState,
     outcome: Result<RestIngestOutcome>,
-) {
+) -> Option<Duration> {
     match outcome {
         Ok(outcome) => {
+            if health.is_component_degraded(RuntimeComponent::RestIngest) {
+                tracing::info!(
+                    source = %source_name,
+                    %rest_url,
+                    "REST ingest recovered after upstream failures"
+                );
+            }
             if outcome.cold_start_seeded {
                 tracing::info!(source = %source_name, "seeded REST ingest cursor (cold start)");
             } else if outcome.processed > 0 {
@@ -117,10 +137,17 @@ fn handle_rest_ingest_outcome(
                 tracing::info!(processed, "REST ingest enqueued live events");
             }
             health.record_component_success(RuntimeComponent::RestIngest);
+            None
         }
         Err(error) => {
-            tracing::warn!(%error, %rest_url, "REST ingest poll failed; will retry next tick");
-            health.record_component_failure(RuntimeComponent::RestIngest, error.to_string());
+            let error_detail = format!("{error:#}");
+            health.record_component_failure(RuntimeComponent::RestIngest, error_detail.clone());
+            let consecutive_failures =
+                health.component_consecutive_failures(RuntimeComponent::RestIngest);
+            let delay = rest_ingest_retry_delay(poll_interval, consecutive_failures);
+            let backoff_secs = delay.as_secs();
+            tracing::warn!(error = %error_detail, %rest_url, consecutive_failures, backoff_secs, "REST ingest poll failed; backing off before retry");
+            Some(delay)
         }
     }
 }
@@ -818,11 +845,13 @@ async fn run_supervised_loop<F, T, Fut>(
 where
     F: std::future::Future<Output = ()>,
     T: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Option<Duration>>,
 {
     tokio::pin!(shutdown);
+    let mut backoff_until: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => {
                 background_tasks.abort_all();
                 while background_tasks.join_next().await.is_some() {}
@@ -833,8 +862,21 @@ where
                 while background_tasks.join_next().await.is_some() {}
                 return Err(background_task_exit_error(exited));
             }
-            _ = ticker.tick() => {
-                on_tick().await;
+            _ = async {
+                match backoff_until {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => {
+                        ticker.tick().await;
+                    }
+                }
+            } => {
+                let was_backed_off = backoff_until.is_some();
+                backoff_until = on_tick().await.map(|delay| {
+                    tokio::time::Instant::now() + delay
+                });
+                if was_backed_off && backoff_until.is_none() {
+                    ticker.reset();
+                }
             }
         }
     }
@@ -924,19 +966,25 @@ where
     // holding a WebSocket firehose. The REST endpoint returns the same full,
     // signed Nostr events; we reuse the publish pipeline + ingest_offsets cursor.
     // (Author-history backfill still uses the WS path via BackfillPlanner.)
-    let rest = crate::funnelcake_rest::FunnelcakeRestClient::new(config.relay_rest_url.clone());
+    let rest = crate::funnelcake_rest::FunnelcakeRestClient::with_timeout(
+        config.relay_rest_url.clone(),
+        Duration::from_secs(config.relay_rest_timeout_secs.max(1)),
+    );
     const REST_INGEST_KINDS: [u64; 2] = [34236, 34235];
-    const REST_INGEST_LIMIT: u32 = 100;
+    let rest_ingest_limit = config.relay_rest_limit.clamp(1, MAX_RELAY_REST_LIMIT);
     const REST_INGEST_MAX_PAGES: usize = 5;
 
     tracing::info!(
         rest_url = %config.relay_rest_url,
         source = %config.relay_source_name,
         poll_interval_secs = config.relay_poll_interval_secs,
+        rest_timeout_secs = config.relay_rest_timeout_secs,
+        rest_limit = rest_ingest_limit,
         "starting REST live-ingest poll loop"
     );
 
-    let ticker = delay_interval(Duration::from_secs(config.relay_poll_interval_secs.max(1)));
+    let poll_interval = Duration::from_secs(config.relay_poll_interval_secs.max(1));
+    let ticker = delay_interval(poll_interval);
     run_supervised_loop(background_tasks, ticker, shutdown, || async {
         let outcome = run_rest_ingest_once(
             &rest,
@@ -944,16 +992,17 @@ where
             &config.relay_source_name,
             pipeline.as_ref(),
             &REST_INGEST_KINDS,
-            REST_INGEST_LIMIT,
+            rest_ingest_limit,
             REST_INGEST_MAX_PAGES,
         )
         .await;
         handle_rest_ingest_outcome(
             &config.relay_source_name,
             &config.relay_rest_url,
+            poll_interval,
             &health,
             outcome,
-        );
+        )
     })
     .await
 }
@@ -1159,48 +1208,84 @@ mod tests {
     fn handle_rest_ingest_outcome_records_all_variants() {
         init_test_tracing();
         let health = RuntimeHealthState::new();
-        for _ in 0..3 {
-            handle_rest_ingest_outcome(
+        let poll_interval = Duration::from_secs(15);
+        for expected_backoff in [30u64, 60, 60] {
+            let delay = handle_rest_ingest_outcome(
                 "divine-sky-bridge",
                 "https://relay.example/api",
+                poll_interval,
                 &health,
                 Err(anyhow::anyhow!("upstream 503")),
             );
+            assert_eq!(delay, Some(Duration::from_secs(expected_backoff)));
         }
-        assert!(!health.is_ready());
+        assert!(
+            health.is_ready(),
+            "upstream REST ingest timeouts must not take pod /health/ready offline"
+        );
+        assert!(
+            health.is_component_degraded(RuntimeComponent::RestIngest),
+            "sustained REST ingest failures must still surface as degraded"
+        );
 
-        handle_rest_ingest_outcome(
-            "divine-sky-bridge",
-            "https://relay.example/api",
-            &health,
-            Ok(RestIngestOutcome {
-                processed: 0,
-                cold_start_seeded: true,
-            }),
+        assert_eq!(
+            handle_rest_ingest_outcome(
+                "divine-sky-bridge",
+                "https://relay.example/api",
+                poll_interval,
+                &health,
+                Ok(RestIngestOutcome {
+                    processed: 0,
+                    cold_start_seeded: true,
+                }),
+            ),
+            None
+        );
+        assert!(health.is_ready());
+        assert!(!health.is_component_degraded(RuntimeComponent::RestIngest));
+
+        assert_eq!(
+            handle_rest_ingest_outcome(
+                "divine-sky-bridge",
+                "https://relay.example/api",
+                poll_interval,
+                &health,
+                Ok(RestIngestOutcome {
+                    processed: 2,
+                    cold_start_seeded: false,
+                }),
+            ),
+            None
         );
         assert!(health.is_ready());
 
-        handle_rest_ingest_outcome(
-            "divine-sky-bridge",
-            "https://relay.example/api",
-            &health,
-            Ok(RestIngestOutcome {
-                processed: 2,
-                cold_start_seeded: false,
-            }),
-        );
-        assert!(health.is_ready());
-
-        handle_rest_ingest_outcome(
-            "divine-sky-bridge",
-            "https://relay.example/api",
-            &health,
-            Ok(RestIngestOutcome::default()),
+        assert_eq!(
+            handle_rest_ingest_outcome(
+                "divine-sky-bridge",
+                "https://relay.example/api",
+                poll_interval,
+                &health,
+                Ok(RestIngestOutcome::default()),
+            ),
+            None
         );
         assert!(health.is_ready());
         assert_eq!(
             health.component_success_count(RuntimeComponent::RestIngest),
             3
+        );
+
+        // Verify scaling for smaller and larger configured poll intervals:
+        // backoff always exceeds the healthy cadence and caps at max(interval, 60s).
+        for (failures, expected_secs) in [(1, 10), (2, 20), (3, 40), (4, 60), (5, 60)] {
+            assert_eq!(
+                rest_ingest_retry_delay(Duration::from_secs(5), failures),
+                Duration::from_secs(expected_secs)
+            );
+        }
+        assert_eq!(
+            rest_ingest_retry_delay(Duration::from_secs(120), 1),
+            Duration::from_secs(120)
         );
     }
 
@@ -1294,10 +1379,59 @@ mod tests {
             tasks,
             delay_interval(Duration::from_secs(60)),
             std::future::pending(),
-            || async {},
+            || async { None },
         )
         .await
         .expect_err("unexpected background exit must surface as an error");
         assert!(err.to_string().contains("exited unexpectedly"));
+    }
+
+    #[tokio::test]
+    async fn run_supervised_loop_applies_backoff_after_failed_tick() {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(std::future::pending());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let tick_times = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tick_times_for_loop = tick_times.clone();
+        let mut shutdown_tx = Some(shutdown_tx);
+
+        run_supervised_loop(
+            tasks,
+            delay_interval(Duration::from_millis(25)),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            move || {
+                let mut times = tick_times_for_loop.lock().unwrap();
+                times.push(tokio::time::Instant::now());
+                let count = times.len();
+                drop(times);
+                if count == 3 {
+                    if let Some(tx) = shutdown_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                async move {
+                    if count == 1 {
+                        Some(Duration::from_millis(50))
+                    } else {
+                        None
+                    }
+                }
+            },
+        )
+        .await
+        .expect("supervised loop should shut down cleanly");
+
+        let times = tick_times.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[1].duration_since(times[0]) >= Duration::from_millis(45),
+            "backoff delay should hold off tick 2 after a failed tick"
+        );
+        assert!(
+            times[2].duration_since(times[1]) >= Duration::from_millis(20),
+            "ticker.reset() should preserve the normal cadence after backoff recovery"
+        );
     }
 }

@@ -8,6 +8,9 @@ const PRODUCTION_DIVINE_HANDLE_DOMAIN: &str = "divine.video";
 const PRODUCTION_DIVINE_PDS_URL: &str = "https://pds.divine.video";
 pub const DEFAULT_BACKFILL_BATCH_SIZE: i64 = 25;
 pub const DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS: u64 = 30;
+pub const DEFAULT_RELAY_REST_TIMEOUT_SECS: u64 = 20;
+pub const DEFAULT_RELAY_REST_LIMIT: u32 = 100;
+pub const MAX_RELAY_REST_LIMIT: u32 = 100;
 
 /// Configuration for the ATBridge service.
 #[derive(Debug, Clone)]
@@ -21,6 +24,12 @@ pub struct BridgeConfig {
     pub relay_rest_url: String,
     /// Poll cadence for the REST live-ingest loop, seconds (RELAY_POLL_INTERVAL_SECS).
     pub relay_poll_interval_secs: u64,
+    /// HTTP timeout for each Funnelcake REST live-ingest request, seconds
+    /// (RELAY_REST_TIMEOUT_SECS, default 20).
+    pub relay_rest_timeout_secs: u64,
+    /// Page size for Funnelcake REST live-ingest requests
+    /// (RELAY_REST_LIMIT, default 100, clamped to 1..=100).
+    pub relay_rest_limit: u32,
     /// rsky-pds XRPC base URL (PDS_URL).
     pub pds_url: String,
     /// Bearer token used for PDS XRPC writes (PDS_AUTH_TOKEN).
@@ -68,55 +77,73 @@ pub struct BridgeConfig {
 impl BridgeConfig {
     /// Load configuration from environment variables.
     pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let relay_url = lookup("RELAY_URL").context("RELAY_URL must be set")?;
+        let relay_rest_url = lookup("RELAY_REST_URL")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| derive_rest_base(&relay_url));
         Ok(Self {
-            relay_url: env::var("RELAY_URL").context("RELAY_URL must be set")?,
-            relay_rest_url: env::var("RELAY_REST_URL")
-                .ok()
-                .unwrap_or_else(|| derive_rest_base(&env::var("RELAY_URL").unwrap_or_default())),
-            relay_poll_interval_secs: env::var("RELAY_POLL_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(15),
-            pds_url: env::var("PDS_URL").context("PDS_URL must be set")?,
-            pds_auth_token: env::var("PDS_AUTH_TOKEN").context("PDS_AUTH_TOKEN must be set")?,
-            blossom_url: env::var("BLOSSOM_URL").context("BLOSSOM_URL must be set")?,
-            database_url: env::var("DATABASE_URL").context("DATABASE_URL must be set")?,
-            s3_endpoint: env::var("S3_ENDPOINT").context("S3_ENDPOINT must be set")?,
-            s3_bucket: env::var("S3_BUCKET").context("S3_BUCKET must be set")?,
-            relay_source_name: env::var("RELAY_SOURCE_NAME")
-                .unwrap_or_else(|_| "nostr-relay".to_string()),
-            health_bind_addr: env::var("HEALTH_BIND_ADDR")
-                .unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
-            plc_directory_url: env::var("PLC_DIRECTORY_URL")
+            relay_url,
+            relay_rest_url,
+            relay_poll_interval_secs: parse_positive_u64(
+                lookup("RELAY_POLL_INTERVAL_SECS").as_deref(),
+                15,
+            ),
+            relay_rest_timeout_secs: parse_positive_u64(
+                lookup("RELAY_REST_TIMEOUT_SECS").as_deref(),
+                DEFAULT_RELAY_REST_TIMEOUT_SECS,
+            ),
+            relay_rest_limit: parse_rest_limit(
+                lookup("RELAY_REST_LIMIT").as_deref(),
+                DEFAULT_RELAY_REST_LIMIT,
+            ),
+            pds_url: lookup("PDS_URL").context("PDS_URL must be set")?,
+            pds_auth_token: lookup("PDS_AUTH_TOKEN").context("PDS_AUTH_TOKEN must be set")?,
+            blossom_url: lookup("BLOSSOM_URL").context("BLOSSOM_URL must be set")?,
+            database_url: lookup("DATABASE_URL").context("DATABASE_URL must be set")?,
+            s3_endpoint: lookup("S3_ENDPOINT").context("S3_ENDPOINT must be set")?,
+            s3_bucket: lookup("S3_BUCKET").context("S3_BUCKET must be set")?,
+            relay_source_name: lookup("RELAY_SOURCE_NAME")
+                .unwrap_or_else(|| "nostr-relay".to_string()),
+            health_bind_addr: lookup("HEALTH_BIND_ADDR")
+                .unwrap_or_else(|| "0.0.0.0:8080".to_string()),
+            plc_directory_url: lookup("PLC_DIRECTORY_URL")
                 .context("PLC_DIRECTORY_URL must be set")?,
-            handle_domain: env::var("HANDLE_DOMAIN").context("HANDLE_DOMAIN must be set")?,
+            handle_domain: lookup("HANDLE_DOMAIN").context("HANDLE_DOMAIN must be set")?,
             plc_recovery_rotation_did_keys: parse_recovery_rotation_did_keys(
-                env::var("PLC_RECOVERY_ROTATION_DID_KEYS").ok().as_deref(),
+                lookup("PLC_RECOVERY_ROTATION_DID_KEYS").as_deref(),
             )?,
-            account_email_domain: env::var("ACCOUNT_EMAIL_DOMAIN")
-                .unwrap_or_else(|_| "divine.video".to_string()),
-            provisioning_bearer_token: env::var("ATPROTO_PROVISIONING_TOKEN")
+            account_email_domain: lookup("ACCOUNT_EMAIL_DOMAIN")
+                .unwrap_or_else(|| "divine.video".to_string()),
+            provisioning_bearer_token: lookup("ATPROTO_PROVISIONING_TOKEN")
                 .context("ATPROTO_PROVISIONING_TOKEN must be set")?,
-            video_service_url: env::var("VIDEO_SERVICE_URL")
-                .unwrap_or_else(|_| "https://video.bsky.app".to_string()),
-            video_service_enabled: env::var("VIDEO_SERVICE_ENABLED")
+            video_service_url: lookup("VIDEO_SERVICE_URL")
+                .unwrap_or_else(|| "https://video.bsky.app".to_string()),
+            video_service_enabled: lookup("VIDEO_SERVICE_ENABLED")
                 .map(|v| v == "true")
                 .unwrap_or(false),
-            video_service_poll_timeout_secs: env::var("VIDEO_SERVICE_POLL_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(120),
-            video_service_poll_interval_ms: env::var("VIDEO_SERVICE_POLL_INTERVAL_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(5000),
-            watchdog_enabled: env::var("WATCHDOG_ENABLED")
+            video_service_poll_timeout_secs: parse_positive_u64(
+                lookup("VIDEO_SERVICE_POLL_TIMEOUT_SECS").as_deref(),
+                120,
+            ),
+            video_service_poll_interval_ms: parse_positive_u64(
+                lookup("VIDEO_SERVICE_POLL_INTERVAL_MS").as_deref(),
+                5000,
+            ),
+            watchdog_enabled: lookup("WATCHDOG_ENABLED")
                 .map(|v| v == "true")
                 .unwrap_or(false),
-            watchdog_interval_secs: env::var("WATCHDOG_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30),
+            watchdog_interval_secs: parse_positive_u64(
+                lookup("WATCHDOG_INTERVAL_SECS").as_deref(),
+                30,
+            ),
         })
     }
 
@@ -135,6 +162,19 @@ impl BridgeConfig {
 
         self.pds_url.clone()
     }
+}
+
+fn parse_positive_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+fn parse_rest_limit(raw: Option<&str>, default: u32) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.min(MAX_RELAY_REST_LIMIT))
+        .unwrap_or(default)
 }
 
 /// Derive the Funnelcake REST API base URL from the relay WebSocket URL:
@@ -195,13 +235,14 @@ mod tests {
 
     #[test]
     fn from_env_missing_var_returns_error() {
-        // With no env vars set, from_env should fail.
-        // We can't guarantee env is clean, but RELAY_URL is unlikely to be set in CI.
-        // Instead we just verify the struct can be constructed manually.
+        assert!(BridgeConfig::from_env().is_err());
+
         let config = BridgeConfig {
             relay_url: "wss://relay.example.com".into(),
             relay_rest_url: "https://relay.example.com/api".into(),
             relay_poll_interval_secs: 15,
+            relay_rest_timeout_secs: DEFAULT_RELAY_REST_TIMEOUT_SECS,
+            relay_rest_limit: DEFAULT_RELAY_REST_LIMIT,
             pds_url: "https://pds.example.com".into(),
             pds_auth_token: "test-token".into(),
             blossom_url: "https://blossom.example.com".into(),
@@ -232,6 +273,8 @@ mod tests {
             relay_url: "wss://relay.example.com".into(),
             relay_rest_url: "https://relay.example.com/api".into(),
             relay_poll_interval_secs: 15,
+            relay_rest_timeout_secs: DEFAULT_RELAY_REST_TIMEOUT_SECS,
+            relay_rest_limit: DEFAULT_RELAY_REST_LIMIT,
             pds_url: "https://pds.staging.dvines.org".into(),
             pds_auth_token: "test-token".into(),
             blossom_url: "https://blossom.example.com".into(),
@@ -329,6 +372,8 @@ mod tests {
             relay_url: "wss://relay.example.com".into(),
             relay_rest_url: "https://relay.example.com/api".into(),
             relay_poll_interval_secs: 15,
+            relay_rest_timeout_secs: DEFAULT_RELAY_REST_TIMEOUT_SECS,
+            relay_rest_limit: DEFAULT_RELAY_REST_LIMIT,
             pds_url: "http://pds:2583".into(),
             pds_auth_token: "test-token".into(),
             blossom_url: "https://blossom.example.com".into(),
@@ -351,5 +396,79 @@ mod tests {
         };
 
         assert_eq!(config.provisioning_pds_url(), "http://pds:2583");
+    }
+
+    #[test]
+    fn from_lookup_loads_defaults_and_overrides_rest_settings() {
+        let mut vars = std::collections::HashMap::from([
+            ("RELAY_URL", "wss://relay.divine.video"),
+            ("PDS_URL", "https://pds.divine.video"),
+            ("PDS_AUTH_TOKEN", "pds-secret"),
+            ("BLOSSOM_URL", "https://media.divine.video"),
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("S3_ENDPOINT", "https://s3.example.com"),
+            ("S3_BUCKET", "bucket"),
+            ("PLC_DIRECTORY_URL", "https://plc.directory"),
+            ("HANDLE_DOMAIN", "divine.video"),
+            ("ATPROTO_PROVISIONING_TOKEN", "prov-secret"),
+        ]);
+
+        let defaults = BridgeConfig::from_lookup(|k| vars.get(k).map(|v| (*v).to_string()))
+            .expect("required env vars should build default config");
+        assert_eq!(defaults.relay_rest_url, "https://relay.divine.video/api");
+        assert_eq!(defaults.relay_poll_interval_secs, 15);
+        assert_eq!(
+            defaults.relay_rest_timeout_secs,
+            DEFAULT_RELAY_REST_TIMEOUT_SECS
+        );
+        assert_eq!(defaults.relay_rest_limit, DEFAULT_RELAY_REST_LIMIT);
+        assert_eq!(defaults.relay_source_name, "nostr-relay");
+        assert_eq!(defaults.health_bind_addr, "0.0.0.0:8080");
+        assert_eq!(defaults.account_email_domain, "divine.video");
+        assert_eq!(defaults.video_service_url, "https://video.bsky.app");
+        assert!(!defaults.video_service_enabled);
+        assert!(!defaults.watchdog_enabled);
+        assert_eq!(defaults.watchdog_interval_secs, 30);
+
+        vars.insert("RELAY_REST_URL", "   ");
+        vars.insert("RELAY_REST_TIMEOUT_SECS", "0");
+        let blank_overrides = BridgeConfig::from_lookup(|k| vars.get(k).map(|v| (*v).to_string()))
+            .expect("blank/zero overrides should fall back to defaults");
+        assert_eq!(
+            blank_overrides.relay_rest_url,
+            "https://relay.divine.video/api"
+        );
+        assert_eq!(
+            blank_overrides.relay_rest_timeout_secs,
+            DEFAULT_RELAY_REST_TIMEOUT_SECS
+        );
+
+        vars.insert(
+            "RELAY_REST_URL",
+            "  http://funnelcake-api.funnelcake.svc.cluster.local:8080/api  ",
+        );
+        vars.insert("RELAY_POLL_INTERVAL_SECS", "0");
+        vars.insert("RELAY_REST_TIMEOUT_SECS", "30");
+        vars.insert("RELAY_REST_LIMIT", "250");
+        vars.insert("VIDEO_SERVICE_ENABLED", "true");
+        vars.insert("WATCHDOG_ENABLED", "true");
+        vars.insert("WATCHDOG_INTERVAL_SECS", "60");
+
+        let overridden = BridgeConfig::from_lookup(|k| vars.get(k).map(|v| (*v).to_string()))
+            .expect("overridden env vars should parse");
+        assert_eq!(
+            overridden.relay_rest_url,
+            "http://funnelcake-api.funnelcake.svc.cluster.local:8080/api"
+        );
+        assert_eq!(overridden.relay_poll_interval_secs, 15);
+        assert_eq!(overridden.relay_rest_timeout_secs, 30);
+        assert_eq!(overridden.relay_rest_limit, MAX_RELAY_REST_LIMIT);
+        assert!(overridden.video_service_enabled);
+        assert!(overridden.watchdog_enabled);
+        assert_eq!(overridden.watchdog_interval_secs, 60);
+
+        assert_eq!(parse_rest_limit(Some("25"), 100), 25);
+        assert_eq!(parse_rest_limit(Some("0"), 100), 100);
+        assert_eq!(parse_rest_limit(Some("not-a-number"), 100), 100);
     }
 }
