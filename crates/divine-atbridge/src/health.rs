@@ -50,6 +50,7 @@ pub enum RuntimeComponent {
 #[derive(Default)]
 struct ComponentHealth {
     consecutive_failures: u32,
+    success_count: u64,
     degraded: bool,
 }
 
@@ -113,6 +114,7 @@ impl RuntimeHealthState {
         let mut inner = self.inner.lock().unwrap();
         let entry = inner.components.entry(component).or_default();
         entry.consecutive_failures = 0;
+        entry.success_count = entry.success_count.saturating_add(1);
         entry.degraded = false;
         if inner.components.values().all(|state| !state.degraded) {
             inner.last_error = None;
@@ -155,6 +157,16 @@ impl RuntimeHealthState {
             .components
             .get(&component)
             .map(|state| state.consecutive_failures)
+            .unwrap_or(0)
+    }
+
+    pub fn component_success_count(&self, component: RuntimeComponent) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .components
+            .get(&component)
+            .map(|state| state.success_count)
             .unwrap_or(0)
     }
 }

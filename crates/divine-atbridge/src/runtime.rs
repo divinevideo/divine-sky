@@ -614,6 +614,30 @@ where
     })
 }
 
+fn handle_lease_renewal_outcome(event_id: &str, outcome: Result<bool>) -> bool {
+    match outcome {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(error) => {
+            tracing::warn!(
+                nostr_event_id = %event_id,
+                error = %format!("{error:#}"),
+                "failed to renew publish-job lease"
+            );
+            true
+        }
+    }
+}
+
+fn background_task_exit_error(
+    result: std::result::Result<(), tokio::task::JoinError>,
+) -> anyhow::Error {
+    match result {
+        Ok(()) => anyhow::anyhow!("AT bridge background loop exited unexpectedly"),
+        Err(error) => anyhow::anyhow!("AT bridge background loop terminated: {error}"),
+    }
+}
+
 async fn renew_job_lease_once(
     connection: &SharedConnection,
     event_id: &str,
@@ -704,22 +728,14 @@ where
             tokio::select! {
                 _ = &mut heartbeat_stopped => break,
                 _ = interval.tick() => {
-                    match renew_job_lease_once(
+                    let renewed = renew_job_lease_once(
                         &heartbeat_connection,
                         &heartbeat_event_id,
                         &heartbeat_owner,
                     )
-                    .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(error) => {
-                            tracing::warn!(
-                                nostr_event_id = %heartbeat_event_id,
-                                error = %format!("{error:#}"),
-                                "failed to renew publish-job lease"
-                            );
-                        }
+                    .await;
+                    if !handle_lease_renewal_outcome(&heartbeat_event_id, renewed) {
+                        break;
                     }
                 }
             }
@@ -809,11 +825,60 @@ pub async fn run_service(config: &BridgeConfig) -> Result<()> {
     run_service_with_state(config, RuntimeHealthState::new()).await
 }
 
+async fn run_supervised_loop<F, T, Fut>(
+    mut background_tasks: tokio::task::JoinSet<()>,
+    mut ticker: tokio::time::Interval,
+    shutdown: F,
+    mut on_tick: T,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+    T: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                background_tasks.abort_all();
+                while background_tasks.join_next().await.is_some() {}
+                return Ok(());
+            }
+            Some(exited) = background_tasks.join_next() => {
+                background_tasks.abort_all();
+                while background_tasks.join_next().await.is_some() {}
+                return Err(background_task_exit_error(exited));
+            }
+            _ = ticker.tick() => {
+                on_tick().await;
+            }
+        }
+    }
+}
+
 pub async fn run_service_with_state(
     config: &BridgeConfig,
     health: RuntimeHealthState,
 ) -> Result<()> {
-    let connection = build_pool(&config.database_url)?;
+    run_service_with_pool_until(
+        config,
+        build_pool(&config.database_url)?,
+        health,
+        std::future::pending(),
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn run_service_with_pool_until<F>(
+    config: &BridgeConfig,
+    connection: SharedConnection,
+    health: RuntimeHealthState,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
     let account_store = DbAccountStore::new(connection.clone());
     let record_store = DbRecordStore::new(connection.clone());
     let blob_fetcher = HttpBlobFetcher::new(Duration::from_secs(60))?;
@@ -853,8 +918,9 @@ pub async fn run_service_with_state(
         RuntimeBackfillRelayConnector,
         DEFAULT_BACKFILL_BATCH_SIZE,
     );
+    let mut background_tasks = tokio::task::JoinSet::new();
     let planner_health = health.clone();
-    tokio::spawn(async move {
+    background_tasks.spawn(async move {
         let mut ticker =
             delay_interval(Duration::from_secs(DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS));
         loop {
@@ -862,13 +928,13 @@ pub async fn run_service_with_state(
             handle_backfill_planner_outcome(&planner_health, backfill_planner.run_once().await);
         }
     });
-    tokio::spawn(publish_worker_loop(
+    background_tasks.spawn(publish_worker_loop(
         PublishJobSource::Live,
         connection.clone(),
         pipeline.clone(),
         health.clone(),
     ));
-    tokio::spawn(publish_worker_loop(
+    background_tasks.spawn(publish_worker_loop(
         PublishJobSource::Backfill,
         connection.clone(),
         pipeline.clone(),
@@ -891,9 +957,8 @@ pub async fn run_service_with_state(
         "starting REST live-ingest poll loop"
     );
 
-    let mut ticker = delay_interval(Duration::from_secs(config.relay_poll_interval_secs.max(1)));
-    loop {
-        ticker.tick().await;
+    let ticker = delay_interval(Duration::from_secs(config.relay_poll_interval_secs.max(1)));
+    run_supervised_loop(background_tasks, ticker, shutdown, || async {
         let outcome = run_rest_ingest_once(
             &rest,
             &connection,
@@ -910,7 +975,8 @@ pub async fn run_service_with_state(
             &health,
             outcome,
         );
-    }
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1192,5 +1258,46 @@ mod tests {
 
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[test]
+    fn handle_lease_renewal_outcome_distinguishes_active_lost_and_error() {
+        assert!(handle_lease_renewal_outcome("evt-1", Ok(true)));
+        assert!(!handle_lease_renewal_outcome("evt-1", Ok(false)));
+        assert!(handle_lease_renewal_outcome(
+            "evt-1",
+            Err(anyhow::anyhow!("transient db blip")),
+        ));
+    }
+
+    #[tokio::test]
+    async fn background_task_exit_error_formats_clean_and_panic_exits() {
+        let clean = background_task_exit_error(Ok(()));
+        assert!(clean.to_string().contains("exited unexpectedly"));
+
+        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        let err = background_task_exit_error(panicked);
+        assert!(err.to_string().contains("terminated"));
+    }
+
+    #[tokio::test]
+    async fn run_supervised_loop_aborts_siblings_and_errors_when_child_exits() {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        tasks.spawn(async {
+            std::future::pending::<()>().await;
+        });
+
+        let err = run_supervised_loop(
+            tasks,
+            delay_interval(Duration::from_secs(60)),
+            std::future::pending(),
+            || async {},
+        )
+        .await
+        .expect_err("unexpected background exit must surface as an error");
+        assert!(err.to_string().contains("exited unexpectedly"));
     }
 }

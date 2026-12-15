@@ -17,7 +17,7 @@ use diesel::PgConnection;
 use diesel::RunQueryDsl;
 use divine_atbridge::config::BridgeConfig;
 use divine_atbridge::funnelcake_rest::FunnelcakeRestClient;
-use divine_atbridge::health::RuntimeHealthState;
+use divine_atbridge::health::{RuntimeComponent, RuntimeHealthState};
 use divine_atbridge::nostr_consumer::{NostrConsumer, RelayConnection};
 use divine_atbridge::pipeline::{
     AccountLink, AccountStore, AssetManifestRecord, BlobFetcher, BlobUploader, BridgePipeline,
@@ -27,8 +27,8 @@ use divine_atbridge::publisher::SessionProvider;
 use divine_atbridge::run_bridge_session;
 use divine_atbridge::runtime::{
     enqueue_live_event, run_publish_worker_once, run_publish_worker_once_with_heartbeat,
-    run_rest_ingest_once, run_service_with_state, DbAccountStore, DbRecordStore, DbSessionProvider,
-    SharedConnection, WorkerRunResult,
+    run_rest_ingest_once, run_service_with_pool_until, run_service_with_state, DbAccountStore,
+    DbRecordStore, DbSessionProvider, SharedConnection, WorkerRunResult,
 };
 use divine_bridge_db::models::NewPublishJob;
 use divine_bridge_db::{
@@ -125,6 +125,10 @@ fn reset_database(database_url: &str) {
     execute_batch(
         &mut conn,
         include_str!("../../../migrations/004_publish_job_scheduler/up.sql"),
+    );
+    execute_batch(
+        &mut conn,
+        include_str!("../../../migrations/006_account_pds_session/up.sql"),
     );
     execute_batch(
         &mut conn,
@@ -1296,12 +1300,13 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
     reset_database(&database_url);
 
     let mut server = mockito::Server::new_async().await;
-    let _mock = server
+    let mock = server
         .mock("GET", "/videos/events")
         .match_query(mockito::Matcher::Any)
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(r#"{"videos":[],"next_cursor":null,"has_more":false}"#)
+        .expect_at_least(2)
         .create_async()
         .await;
 
@@ -1312,7 +1317,7 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
         pds_url: "http://127.0.0.1:1".to_string(),
         pds_auth_token: "test-token".to_string(),
         blossom_url: "http://127.0.0.1:1".to_string(),
-        database_url,
+        database_url: database_url.clone(),
         s3_endpoint: "http://127.0.0.1:1".to_string(),
         s3_bucket: "test-bucket".to_string(),
         relay_source_name: "service-smoke-source".to_string(),
@@ -1330,26 +1335,89 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
         watchdog_interval_secs: 30,
     };
 
+    let pool = shared_connection(&database_url);
     let health = RuntimeHealthState::new();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let service_health = health.clone();
     let handle = tokio::spawn(async move {
-        let _ = run_service_with_state(&config, service_health).await;
+        run_service_with_pool_until(&config, pool, service_health, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
     });
 
-    // Wait deterministically for the REST ingest poll loop to hit the mock server.
+    // Wait deterministically until all four loops have completed at least one tick.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !_mock.matched_async().await {
+    let components = [
+        RuntimeComponent::RestIngest,
+        RuntimeComponent::LiveWorker,
+        RuntimeComponent::BackfillWorker,
+        RuntimeComponent::BackfillPlanner,
+    ];
+    while !components
+        .iter()
+        .all(|&component| health.component_success_count(component) >= 1)
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "REST ingest loop should poll the mock endpoint"
+            "all four pooled runtime loops should complete at least one successful iteration"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
     assert!(
         health.is_ready(),
         "pooled runtime loops should remain ready"
     );
+    for component in components {
+        assert_eq!(
+            health.component_consecutive_failures(component),
+            0,
+            "component {component:?} should have zero failures"
+        );
+    }
 
-    handle.abort();
-    let _ = handle.await;
+    let _ = shutdown_tx.send(());
+    handle
+        .await
+        .expect("service task should join cleanly")
+        .expect("service shutdown should return Ok");
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn run_service_with_state_returns_error_for_unreachable_database() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let config = BridgeConfig {
+        relay_url: "wss://relay.example.com".to_string(),
+        relay_rest_url: "http://127.0.0.1:1".to_string(),
+        relay_poll_interval_secs: 1,
+        pds_url: "http://127.0.0.1:1".to_string(),
+        pds_auth_token: "test-token".to_string(),
+        blossom_url: "http://127.0.0.1:1".to_string(),
+        database_url: format!("postgres://127.0.0.1:{}/divine_bridge", addr.port()),
+        s3_endpoint: "http://127.0.0.1:1".to_string(),
+        s3_bucket: "test-bucket".to_string(),
+        relay_source_name: "unreachable-db-source".to_string(),
+        health_bind_addr: "127.0.0.1:0".to_string(),
+        plc_directory_url: "http://127.0.0.1:1".to_string(),
+        handle_domain: "divine.video".to_string(),
+        plc_recovery_rotation_did_keys: Vec::new(),
+        account_email_domain: "divine.video".to_string(),
+        provisioning_bearer_token: "test-token".to_string(),
+        video_service_url: "http://127.0.0.1:1".to_string(),
+        video_service_enabled: false,
+        video_service_poll_timeout_secs: 5,
+        video_service_poll_interval_ms: 100,
+        watchdog_enabled: false,
+        watchdog_interval_secs: 30,
+    };
+
+    let err = run_service_with_state(&config, RuntimeHealthState::new())
+        .await
+        .expect_err("unreachable database should fail startup pool build");
+    assert!(err.to_string().contains("connection pool"));
 }
