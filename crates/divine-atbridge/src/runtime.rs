@@ -1190,6 +1190,18 @@ mod tests {
             }),
         );
         assert!(health.is_ready());
+
+        handle_rest_ingest_outcome(
+            "divine-sky-bridge",
+            "https://relay.example/api",
+            &health,
+            Ok(RestIngestOutcome::default()),
+        );
+        assert!(health.is_ready());
+        assert_eq!(
+            health.component_success_count(RuntimeComponent::RestIngest),
+            3
+        );
     }
 
     #[tokio::test]
