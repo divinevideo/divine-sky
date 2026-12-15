@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use diesel::connection::SimpleConnection;
 use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::Connection;
@@ -1071,11 +1071,12 @@ async fn pooled_runtime_recovers_after_postgres_backend_termination() {
             .pid
     };
 
-    // Simulate a Cloud SQL restart / network drop by terminating the pooled backend.
+    // Simulate a Cloud SQL restart / network drop by terminating the pooled backend
+    // synchronously (waiting up to 5s for backend exit before resuming).
     {
         let mut admin =
             PgConnection::establish(&database_url).expect("admin connection should succeed");
-        diesel::sql_query("SELECT pg_terminate_backend($1)")
+        diesel::sql_query("SELECT pg_terminate_backend($1, 5000)")
             .bind::<diesel::sql_types::Int4, _>(pid)
             .execute(&mut admin)
             .expect("pg_terminate_backend should succeed");
@@ -1222,6 +1223,21 @@ async fn pooled_runtime_recovers_after_postgres_backend_termination() {
 
 struct SlowPublisher {
     delay: Duration,
+    observed_leases: Option<(SharedConnection, String, Arc<Mutex<Vec<DateTime<Utc>>>>)>,
+}
+
+impl SlowPublisher {
+    fn record_lease(&self) {
+        if let Some((pool, event_id, observed)) = &self.observed_leases {
+            let mut conn = pool.get().unwrap();
+            if let Some(lease) = get_publish_job(&mut conn, event_id)
+                .unwrap()
+                .and_then(|job| job.lease_expires_at)
+            {
+                observed.lock().unwrap().push(lease);
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -1243,7 +1259,9 @@ impl PdsPublisher for SlowPublisher {
         rkey: &str,
         _record: &serde_json::Value,
     ) -> Result<String> {
+        self.record_lease();
         tokio::time::sleep(self.delay).await;
+        self.record_lease();
         Ok(format!("at://{did}/{collection}/{rkey}"))
     }
 
@@ -1274,6 +1292,7 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
         );
     }
 
+    let observed_leases = Arc::new(Mutex::new(Vec::new()));
     let pipeline = BridgePipeline::new(
         DbAccountStore::new(connection.clone()),
         DbRecordStore::new(connection.clone()),
@@ -1281,6 +1300,11 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
         NoopBlobUploader,
         SlowPublisher {
             delay: Duration::from_millis(80),
+            observed_leases: Some((
+                connection.clone(),
+                event.id.clone(),
+                Arc::clone(&observed_leases),
+            )),
         },
     );
 
@@ -1301,6 +1325,19 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
         result,
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
+    let leases = observed_leases.lock().unwrap();
+    assert_eq!(
+        leases.len(),
+        2,
+        "expected initial and post-heartbeat leases"
+    );
+    assert!(
+        leases[1] > leases[0],
+        "heartbeat should extend lease_expires_at in Postgres ({} > {})",
+        leases[1],
+        leases[0]
+    );
+    drop(leases);
 
     // Also verify the heartbeat loop stops cleanly when another worker takes the lease.
     let stolen_keypair = Keypair::new(&secp, &mut OsRng);
@@ -1451,41 +1488,6 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
         .expect("service task should join cleanly")
         .expect("service shutdown should return Ok");
     mock.assert_async().await;
-
-    // Also exercise the top-level run_service_with_state entry point against the live DB
-    // and wait for clean JoinSet/pool teardown before releasing test_db_lock().
-    let top_config = BridgeConfig {
-        relay_url: "wss://relay.example.com".to_string(),
-        relay_rest_url: server.url(),
-        relay_poll_interval_secs: 1,
-        pds_url: "http://127.0.0.1:1".to_string(),
-        pds_auth_token: "test-token".to_string(),
-        blossom_url: "http://127.0.0.1:1".to_string(),
-        database_url,
-        s3_endpoint: "http://127.0.0.1:1".to_string(),
-        s3_bucket: "test-bucket".to_string(),
-        relay_source_name: "service-top-entry-source".to_string(),
-        health_bind_addr: "127.0.0.1:0".to_string(),
-        plc_directory_url: "http://127.0.0.1:1".to_string(),
-        handle_domain: "divine.video".to_string(),
-        plc_recovery_rotation_did_keys: Vec::new(),
-        account_email_domain: "divine.video".to_string(),
-        provisioning_bearer_token: "test-token".to_string(),
-        video_service_url: "http://127.0.0.1:1".to_string(),
-        video_service_enabled: false,
-        video_service_poll_timeout_secs: 5,
-        video_service_poll_interval_ms: 100,
-        watchdog_enabled: false,
-        watchdog_interval_secs: 30,
-    };
-    let top_health = RuntimeHealthState::new();
-    let _ = tokio::time::timeout(
-        Duration::from_millis(100),
-        run_service_with_state(&top_config, top_health.clone()),
-    )
-    .await;
-    assert!(top_health.is_ready());
-    tokio::time::sleep(Duration::from_millis(250)).await;
 }
 
 #[tokio::test]

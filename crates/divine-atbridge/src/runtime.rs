@@ -79,22 +79,13 @@ fn handle_publish_worker_outcome(
             nostr_event_id,
             error,
         }) => {
-            tracing::warn!(
-                lane = %lane,
-                nostr_event_id = %nostr_event_id,
-                error = %error,
-                "publish worker job failed"
-            );
+            tracing::warn!(%lane, %nostr_event_id, %error, "publish worker job failed");
             health.record_component_success(component);
             health.record_processing_failure(error);
             None
         }
         Err(error) => {
-            tracing::warn!(
-                lane = %lane,
-                error = %error,
-                "publish worker iteration failed"
-            );
+            tracing::warn!(%lane, %error, "publish worker iteration failed");
             health.record_component_failure(component, error.to_string());
             Some(health.next_component_retry_delay(component))
         }
@@ -120,24 +111,15 @@ fn handle_rest_ingest_outcome(
     match outcome {
         Ok(outcome) => {
             if outcome.cold_start_seeded {
-                tracing::info!(
-                    source = %source_name,
-                    "seeded REST ingest cursor (cold start); no history replayed"
-                );
+                tracing::info!(source = %source_name, "seeded REST ingest cursor (cold start)");
             } else if outcome.processed > 0 {
-                tracing::info!(
-                    processed = outcome.processed,
-                    "REST ingest enqueued new live events"
-                );
+                let processed = outcome.processed;
+                tracing::info!(processed, "REST ingest enqueued live events");
             }
             health.record_component_success(RuntimeComponent::RestIngest);
         }
         Err(error) => {
-            tracing::warn!(
-                error = %error,
-                rest_url = %rest_url,
-                "REST ingest poll failed; will retry next tick"
-            );
+            tracing::warn!(%error, %rest_url, "REST ingest poll failed; will retry next tick");
             health.record_component_failure(RuntimeComponent::RestIngest, error.to_string());
         }
     }
@@ -476,29 +458,34 @@ where
 {
     let decision = pipeline.prepare_publish_job(event).await?;
 
-    run_db(connection, move |conn| match decision {
+    match decision {
         QueueDecision::Enqueue(job) => {
-            let queued = new_publish_job(&job, PublishJobSource::Live)?;
-            enqueue_publish_job(conn, &queued)?;
-            Ok(())
+            run_db(connection, move |conn| {
+                let queued = new_publish_job(&job, PublishJobSource::Live)?;
+                enqueue_publish_job(conn, &queued)?;
+                Ok(())
+            })
+            .await?;
         }
         QueueDecision::Cancel {
             target_nostr_event_id,
             tombstone_job,
         } => {
-            let tombstone = new_publish_job(&tombstone_job, PublishJobSource::Live)?;
-            cancel_publish_job(conn, &tombstone, Some("live delete replay"))?;
+            run_db(connection, move |conn| {
+                let tombstone = new_publish_job(&tombstone_job, PublishJobSource::Live)?;
+                cancel_publish_job(conn, &tombstone, Some("live delete replay"))?;
 
-            if get_record_mapping(conn, &target_nostr_event_id)?.is_some() {
-                let delete_job_envelope = delete_execution_envelope(&tombstone_job)?;
-                let delete_job = new_publish_job(&delete_job_envelope, PublishJobSource::Live)?;
-                enqueue_publish_job(conn, &delete_job)?;
-            }
-            Ok(())
+                if get_record_mapping(conn, &target_nostr_event_id)?.is_some() {
+                    let delete_job_envelope = delete_execution_envelope(&tombstone_job)?;
+                    let delete_job = new_publish_job(&delete_job_envelope, PublishJobSource::Live)?;
+                    enqueue_publish_job(conn, &delete_job)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
-        QueueDecision::Skip { .. } => Ok(()),
-    })
-    .await?;
+        QueueDecision::Skip { .. } => {}
+    }
 
     persist_relay_cursor(connection, relay_source_name, &event.id, event.created_at).await
 }
@@ -619,11 +606,8 @@ fn handle_lease_renewal_outcome(event_id: &str, outcome: Result<bool>) -> bool {
         Ok(true) => true,
         Ok(false) => false,
         Err(error) => {
-            tracing::warn!(
-                nostr_event_id = %event_id,
-                error = %format!("{error:#}"),
-                "failed to renew publish-job lease"
-            );
+            let error = format!("{error:#}");
+            tracing::warn!(nostr_event_id = %event_id, %error, "failed to renew publish-job lease");
             true
         }
     }
@@ -860,13 +844,8 @@ pub async fn run_service_with_state(
     config: &BridgeConfig,
     health: RuntimeHealthState,
 ) -> Result<()> {
-    run_service_with_pool_until(
-        config,
-        build_pool(&config.database_url)?,
-        health,
-        std::future::pending(),
-    )
-    .await
+    let shutdown = std::future::pending();
+    run_service_with_pool_until(config, build_pool(&config.database_url)?, health, shutdown).await
 }
 
 #[doc(hidden)]
