@@ -1,10 +1,14 @@
+mod common;
+
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use diesel::connection::SimpleConnection;
+use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::Connection;
 use diesel::PgConnection;
 use diesel::RunQueryDsl;
@@ -30,8 +34,10 @@ fn execute_batch(conn: &mut PgConnection, sql: &str) {
 }
 
 fn reset_database(database_url: &str) {
+    let expected_db = common::assert_disposable_local_test_database(database_url);
     let mut conn =
         PgConnection::establish(database_url).expect("test database should be reachable");
+    common::assert_connected_test_database(&mut conn, &expected_db);
     execute_batch(
         &mut conn,
         include_str!("../../../migrations/001_bridge_tables/down.sql"),
@@ -251,6 +257,16 @@ struct AccountBackfillStateRow {
     publish_backfill_state: String,
     #[diesel(sql_type = sql_types::Nullable<sql_types::Timestamptz>)]
     publish_backfill_completed_at: Option<DateTime<Utc>>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Text>)]
+    publish_backfill_error: Option<String>,
+}
+
+fn test_pool(database_url: &str) -> divine_bridge_db::DbPool {
+    Pool::builder()
+        .max_size(4)
+        .min_idle(Some(0))
+        .build(ConnectionManager::<PgConnection>::new(database_url))
+        .expect("test database pool should build")
 }
 
 #[test]
@@ -315,9 +331,7 @@ fn backfill_planner_replays_history_oldest_first_and_is_idempotent() {
         PanicPublisher,
     ));
 
-    let shared_conn = Arc::new(Mutex::new(
-        PgConnection::establish(&database_url).expect("test database should be reachable"),
-    ));
+    let shared_conn = test_pool(&database_url);
     let planner = BackfillPlanner::new(
         "wss://relay.example.com".to_string(),
         shared_conn.clone(),
@@ -335,6 +349,8 @@ fn backfill_planner_replays_history_oldest_first_and_is_idempotent() {
     runtime
         .block_on(planner.run_once())
         .expect("planner rerun should stay idempotent");
+    drop(planner);
+    drop(shared_conn);
 
     let mut verify =
         PgConnection::establish(&database_url).expect("test database should be reachable");
@@ -365,7 +381,7 @@ fn backfill_planner_replays_history_oldest_first_and_is_idempotent() {
     );
 
     let account_state: AccountBackfillStateRow = diesel::sql_query(
-        "SELECT publish_backfill_state, publish_backfill_completed_at
+        "SELECT publish_backfill_state, publish_backfill_completed_at, publish_backfill_error
          FROM account_links
          WHERE nostr_pubkey = $1",
     )
@@ -378,4 +394,149 @@ fn backfill_planner_replays_history_oldest_first_and_is_idempotent() {
         account_state.publish_backfill_completed_at.is_some(),
         "planner should mark backlog complete only after EOSE"
     );
+}
+
+struct FailingConnectConnector;
+
+#[async_trait]
+impl BackfillRelayConnector for FailingConnectConnector {
+    type Connection = MockRelayConnection;
+
+    async fn connect(&self, _relay_url: &str) -> Result<Self::Connection> {
+        anyhow::bail!("relay connect refused")
+    }
+}
+
+struct FailingRecvConnection;
+
+#[async_trait]
+impl RelayConnection for FailingRecvConnection {
+    async fn send(&mut self, _msg: String) -> Result<()> {
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Option<String>> {
+        anyhow::bail!("relay read failed")
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct FailingReplayConnector {
+    connect_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl BackfillRelayConnector for FailingReplayConnector {
+    type Connection = FailingRecvConnection;
+
+    async fn connect(&self, _relay_url: &str) -> Result<Self::Connection> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(FailingRecvConnection)
+    }
+}
+
+#[test]
+fn backfill_planner_records_connect_and_replay_failures_with_default_batch_size() {
+    let _guard = test_db_lock().lock().unwrap();
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    let mut conn =
+        PgConnection::establish(&database_url).expect("test database should be reachable");
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let pubkey = hex::encode(keypair.x_only_public_key().0.serialize());
+    insert_ready_account(
+        &mut conn,
+        &pubkey,
+        "did:plc:planner-fail",
+        "planner-fail.divine.video",
+    );
+    drop(conn);
+
+    let pipeline = Arc::new(BridgePipeline::new(
+        StubAccountStore {
+            link: AccountLink {
+                nostr_pubkey: pubkey.clone(),
+                did: "did:plc:planner-fail".to_string(),
+                opted_in: true,
+            },
+        },
+        StubRecordStore,
+        PanicBlobFetcher,
+        PanicBlobUploader,
+        PanicPublisher,
+    ));
+
+    let pool = test_pool(&database_url);
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+
+    let connect_planner = BackfillPlanner::with_default_batch_size(
+        "wss://relay.example.com".to_string(),
+        pool.clone(),
+        pipeline.clone(),
+        FailingConnectConnector,
+    );
+    runtime
+        .block_on(connect_planner.run_once())
+        .expect("connect failure should be recorded on account row");
+
+    let mut verify =
+        PgConnection::establish(&database_url).expect("test database should be reachable");
+    let state_after_connect: AccountBackfillStateRow = diesel::sql_query(
+        "SELECT publish_backfill_state, publish_backfill_completed_at, publish_backfill_error
+         FROM account_links WHERE nostr_pubkey = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(&pubkey)
+    .get_result(&mut verify)
+    .expect("account state should load");
+    assert_eq!(state_after_connect.publish_backfill_state, "failed");
+    assert!(
+        state_after_connect
+            .publish_backfill_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("relay connect refused")),
+        "connect error reason should be persisted"
+    );
+
+    let replay_calls = Arc::new(AtomicUsize::new(0));
+    let replay_planner = BackfillPlanner::with_default_batch_size(
+        "wss://relay.example.com".to_string(),
+        pool.clone(),
+        pipeline,
+        FailingReplayConnector {
+            connect_calls: Arc::clone(&replay_calls),
+        },
+    );
+    runtime
+        .block_on(replay_planner.run_once())
+        .expect("replay failure should be recorded on account row");
+    assert_eq!(
+        replay_calls.load(Ordering::SeqCst),
+        1,
+        "replay connector must have executed"
+    );
+
+    let state_after_replay: AccountBackfillStateRow = diesel::sql_query(
+        "SELECT publish_backfill_state, publish_backfill_completed_at, publish_backfill_error
+         FROM account_links WHERE nostr_pubkey = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(&pubkey)
+    .get_result(&mut verify)
+    .expect("account state should load");
+    assert_eq!(state_after_replay.publish_backfill_state, "failed");
+    assert!(
+        state_after_replay
+            .publish_backfill_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("failed to load relay history")),
+        "replay error reason should replace connect error"
+    );
+
+    drop(connect_planner);
+    drop(replay_planner);
+    drop(pool);
 }

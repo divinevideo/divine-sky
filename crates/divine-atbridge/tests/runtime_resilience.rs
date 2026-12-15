@@ -3,25 +3,34 @@
 // guard is a plain marker lock (no data), so holding it across await is safe.
 #![allow(clippy::await_holding_lock)]
 
+mod common;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use diesel::connection::SimpleConnection;
+use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::Connection;
 use diesel::PgConnection;
 use diesel::RunQueryDsl;
+use divine_atbridge::config::BridgeConfig;
+use divine_atbridge::funnelcake_rest::FunnelcakeRestClient;
+use divine_atbridge::health::{RuntimeComponent, RuntimeHealthState};
 use divine_atbridge::nostr_consumer::{NostrConsumer, RelayConnection};
 use divine_atbridge::pipeline::{
-    AccountLink, AccountStore, BlobFetcher, BlobUploader, BridgePipeline, PdsPublisher,
-    PublishedRecord, RecordMapping, RecordStore,
+    AccountLink, AccountStore, AssetManifestRecord, BlobFetcher, BlobUploader, BridgePipeline,
+    PdsPublisher, PublishedRecord, RecordMapping, RecordStore,
 };
+use divine_atbridge::publisher::SessionProvider;
 use divine_atbridge::run_bridge_session;
 use divine_atbridge::runtime::{
-    enqueue_live_event, run_publish_worker_once, DbAccountStore, DbRecordStore, SharedConnection,
-    WorkerRunResult,
+    enqueue_live_event, run_publish_worker_once, run_publish_worker_once_with_heartbeat,
+    run_rest_ingest_once, run_service_with_pool_until, run_service_with_state, DbAccountStore,
+    DbRecordStore, DbSessionProvider, SharedConnection, WorkerRunResult,
 };
 use divine_bridge_db::models::NewPublishJob;
 use divine_bridge_db::{
@@ -105,8 +114,10 @@ fn execute_batch(conn: &mut PgConnection, sql: &str) {
 }
 
 fn reset_database(database_url: &str) {
+    let expected_db = common::assert_disposable_local_test_database(database_url);
     let mut conn =
         PgConnection::establish(database_url).expect("test database should be reachable");
+    common::assert_connected_test_database(&mut conn, &expected_db);
     execute_batch(
         &mut conn,
         include_str!("../../../migrations/001_bridge_tables/down.sql"),
@@ -118,6 +129,10 @@ fn reset_database(database_url: &str) {
     execute_batch(
         &mut conn,
         include_str!("../../../migrations/004_publish_job_scheduler/up.sql"),
+    );
+    execute_batch(
+        &mut conn,
+        include_str!("../../../migrations/006_account_pds_session/up.sql"),
     );
     execute_batch(
         &mut conn,
@@ -135,9 +150,11 @@ fn test_db_lock() -> &'static Mutex<()> {
 }
 
 fn shared_connection(database_url: &str) -> SharedConnection {
-    Arc::new(Mutex::new(
-        PgConnection::establish(database_url).expect("test database should be reachable"),
-    ))
+    Pool::builder()
+        .max_size(4)
+        .min_idle(Some(0))
+        .build(ConnectionManager::<PgConnection>::new(database_url))
+        .expect("test database pool should build")
 }
 
 fn insert_ready_account(conn: &mut PgConnection, nostr_pubkey: &str, did: &str, handle: &str) {
@@ -512,7 +529,7 @@ async fn runtime_scheduler_persists_cursor_after_enqueue_before_publish_completi
     let keypair = Keypair::new(&secp, &mut OsRng);
     let event = make_profile_event(&keypair, 1_700_100_010, "Queued Before Failure");
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &event.pubkey,
@@ -534,7 +551,7 @@ async fn runtime_scheduler_persists_cursor_after_enqueue_before_publish_completi
         .expect("ingest should persist the queued job");
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         let offset = get_ingest_offset(&mut conn, "runtime-test")
             .expect("cursor lookup should succeed")
             .expect("cursor should exist after enqueue");
@@ -561,7 +578,7 @@ async fn runtime_scheduler_persists_cursor_after_enqueue_before_publish_completi
         WorkerRunResult::Failed { ref nostr_event_id, .. } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -588,7 +605,7 @@ async fn runtime_scheduler_runs_live_lane_without_waiting_for_backfill() {
     let backfill_event = make_profile_event(&backfill_keypair, 1_700_099_000, "Backfill Lane");
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &live_event.pubkey,
@@ -645,7 +662,7 @@ async fn runtime_scheduler_runs_live_lane_without_waiting_for_backfill() {
     ));
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         let live_job = get_publish_job(&mut conn, &live_event.id)
             .expect("live job lookup should succeed")
             .expect("live job should exist");
@@ -675,7 +692,7 @@ async fn runtime_scheduler_runs_live_lane_without_waiting_for_backfill() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &backfill_event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let backfill_job = get_publish_job(&mut conn, &backfill_event.id)
         .expect("backfill job lookup should succeed")
         .expect("backfill job should still exist");
@@ -699,7 +716,7 @@ async fn runtime_scheduler_reclaims_expired_worker_leases() {
     let event = make_profile_event(&keypair, 1_700_100_030, "Lease Recovery");
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &event.pubkey,
@@ -760,7 +777,7 @@ async fn runtime_scheduler_reclaims_expired_worker_leases() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -780,7 +797,7 @@ async fn publish_worker_marks_pipeline_skip_as_ineligible() {
     let keypair = Keypair::new(&secp, &mut OsRng);
     let event = make_profile_event(&keypair, 1_700_100_030, "Skipped Profile");
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         enqueue_publish_job(
             &mut conn,
             &NewPublishJob {
@@ -825,7 +842,7 @@ async fn publish_worker_marks_pipeline_skip_as_ineligible() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -847,7 +864,7 @@ async fn publish_worker_marks_already_processed_skip_as_published() {
     let keypair = Keypair::new(&secp, &mut OsRng);
     let event = make_profile_event(&keypair, 1_700_100_031, "Already Processed Profile");
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         enqueue_publish_job(
             &mut conn,
             &NewPublishJob {
@@ -902,7 +919,7 @@ async fn publish_worker_marks_already_processed_skip_as_published() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -930,7 +947,7 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
         &sha256,
     );
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &event.pubkey,
@@ -969,7 +986,7 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
     assert!(matches!(first, WorkerRunResult::Failed { .. }));
 
     let (reserved_rkey, prepared_record) = {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         let job = get_publish_job(&mut conn, &event.id)
             .expect("job lookup should work")
             .expect("job should exist");
@@ -1001,7 +1018,7 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
     assert_eq!(*fetch_calls.lock().unwrap(), 1, "retry must not refetch");
     assert_eq!(*upload_calls.lock().unwrap(), 1, "retry must not reupload");
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let completed = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should work")
         .expect("job should exist");
@@ -1015,4 +1032,691 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
         .expect("mapping lookup should work")
         .expect("recovery must persist mapping");
     assert_eq!(mapping.rkey, reserved_rkey);
+}
+
+#[derive(diesel::QueryableByName)]
+struct BackendPidRow {
+    #[diesel(sql_type = diesel::sql_types::Int4)]
+    pid: i32,
+}
+
+#[derive(diesel::QueryableByName)]
+struct TerminateBackendRow {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    terminated: bool,
+}
+
+#[test]
+fn disposable_local_test_database_guard_rejects_non_local_and_non_test_targets() {
+    assert_eq!(
+        common::validate_disposable_local_test_database_url(
+            "postgres://127.0.0.1:5432/divine_bridge"
+        ),
+        Ok("divine_bridge".to_string())
+    );
+    assert_eq!(
+        common::validate_disposable_local_test_database_url("postgres://[::1]:5432/divine_bridge"),
+        Ok("divine_bridge".to_string())
+    );
+    assert_eq!(
+        common::validate_disposable_local_test_database_url(
+            "postgresql://localhost:5432/atbridge_local_test"
+        ),
+        Ok("atbridge_local_test".to_string())
+    );
+
+    for rejected in [
+        "postgres://10.0.0.5:5432/divine_bridge",
+        "postgres://db.example.com:5432/divine_bridge",
+        "postgres://127.0.0.1:5432/divine_bridge?host=prod.internal",
+        "postgres://127.0.0.1:5432/divine_bridge?hostaddr=10.0.0.5",
+        "postgres://127.0.0.1:5432/divine_bridge?service=prod",
+        "postgres://127.0.0.1:5432/divine_bridge?dbname=production",
+        "postgres://127.0.0.1:5432/production",
+        "postgres://127.0.0.1:5432/divine_staging",
+        "postgres://127.0.0.1:5432/keycast",
+        "postgres://127.0.0.1:5432/postgres",
+    ] {
+        assert!(
+            common::validate_disposable_local_test_database_url(rejected).is_err(),
+            "expected test DB guard to reject {rejected}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pooled_runtime_recovers_after_postgres_backend_termination() {
+    let _guard = test_db_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let database_url = test_database_url();
+    let expected_db = common::assert_disposable_local_test_database(&database_url);
+    reset_database(&database_url);
+
+    // Single-slot pool guarantees the next checkout hits the terminated backend
+    // and must transparently discard and reconnect it.
+    let pool: SharedConnection = Pool::builder()
+        .max_size(1)
+        .min_idle(Some(0))
+        .build(ConnectionManager::<PgConnection>::new(&database_url))
+        .expect("single-slot test pool should build");
+
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let event = make_video_event(
+        &keypair,
+        1_700_200_010,
+        "https://blossom.example/reconnect.mp4",
+        &"a".repeat(64),
+    );
+    let did = "did:plc:reconnect-test";
+
+    let pid = {
+        let mut conn = pool.get().expect("initial checkout should succeed");
+        insert_ready_account(&mut conn, &event.pubkey, did, "reconnect.divine.video");
+        diesel::sql_query("SELECT pg_backend_pid() AS pid")
+            .get_result::<BackendPidRow>(&mut conn)
+            .expect("backend pid lookup should succeed")
+            .pid
+    };
+
+    // Simulate a Cloud SQL restart / network drop by terminating only this test
+    // pool's backend in the verified local test database, waiting up to 5s for
+    // backend exit and asserting Postgres reports terminated = true.
+    {
+        let mut admin =
+            PgConnection::establish(&database_url).expect("admin connection should succeed");
+        common::assert_connected_test_database(&mut admin, &expected_db);
+        let row = diesel::sql_query(
+            "SELECT pg_terminate_backend(pid, 5000) AS terminated
+             FROM pg_stat_activity
+             WHERE pid = $1
+               AND datname = current_database()
+               AND pid <> pg_backend_pid()",
+        )
+        .bind::<diesel::sql_types::Int4, _>(pid)
+        .get_result::<TerminateBackendRow>(&mut admin)
+        .expect("test backend PID should be active in the local test database");
+        assert!(
+            row.terminated,
+            "expected test backend PID {pid} to terminate before reconnection check"
+        );
+    }
+
+    let account_store = DbAccountStore::new(pool.clone());
+    let link = account_store
+        .get_account_link(&event.pubkey)
+        .await
+        .expect("pooled account lookup should reconnect after backend termination")
+        .expect("linked account should be found");
+    assert_eq!(link.did, did);
+
+    let reconnected_pid = {
+        let mut conn = pool
+            .get()
+            .expect("reconnected pool checkout should succeed");
+        diesel::sql_query("SELECT pg_backend_pid() AS pid")
+            .get_result::<BackendPidRow>(&mut conn)
+            .expect("reconnected backend pid lookup should succeed")
+            .pid
+    };
+    assert_ne!(
+        reconnected_pid, pid,
+        "reconnected single-slot pool should use a new Postgres backend PID"
+    );
+
+    let session_provider = DbSessionProvider::new(pool.clone());
+    session_provider
+        .store_session(did, "access-jwt-1", "refresh-jwt-1")
+        .await
+        .expect("pooled session write should succeed");
+    assert_eq!(
+        session_provider
+            .access_token(did)
+            .await
+            .expect("access token lookup should succeed")
+            .as_deref(),
+        Some("access-jwt-1")
+    );
+    assert_eq!(
+        session_provider
+            .refresh_token(did)
+            .await
+            .expect("refresh token lookup should succeed")
+            .as_deref(),
+        Some("refresh-jwt-1")
+    );
+
+    let record_store = DbRecordStore::new(pool.clone());
+    record_store
+        .save_asset_manifest(AssetManifestRecord {
+            source_sha256: "b".repeat(64),
+            blossom_url: Some("https://blossom.example/reconnect.mp4".to_string()),
+            at_blob_cid: "bafkreireconnect".to_string(),
+            mime: "video/mp4".to_string(),
+            bytes: 1234,
+            is_derivative: false,
+        })
+        .await
+        .expect("pooled asset manifest write should succeed");
+    record_store
+        .save_record_mapping(RecordMapping {
+            nostr_event_id: "evt-status-check".to_string(),
+            at_uri: format!("at://{did}/app.bsky.feed.post/statusrkey"),
+            did: did.to_string(),
+            collection: "app.bsky.feed.post".to_string(),
+            rkey: "statusrkey".to_string(),
+            deleted: false,
+        })
+        .await
+        .expect("pooled record mapping write should succeed");
+    record_store
+        .update_record_mapping_status(
+            "evt-status-check",
+            Some("bafy-cid-1"),
+            RecordStatus::Published,
+        )
+        .await
+        .expect("pooled status update should succeed");
+
+    let mut server = mockito::Server::new_async().await;
+    let seed_event = make_video_event(
+        &keypair,
+        1_700_200_000,
+        "https://blossom.example/seed.mp4",
+        &"c".repeat(64),
+    );
+    let _cold_start_mock = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "videos": [{ "event": seed_event }],
+                "next_cursor": null,
+                "has_more": false
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _live_mock = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "videos": [{ "event": event }],
+                "next_cursor": null,
+                "has_more": false
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let rest = FunnelcakeRestClient::new(server.url());
+    let pipeline = build_runtime_pipeline(pool.clone(), FlakyPublisher::default());
+
+    let seeded = run_rest_ingest_once(&rest, &pool, "reconnect-source", &pipeline, &[34235], 50, 1)
+        .await
+        .expect("cold start REST ingest should seed cursor");
+    assert!(seeded.cold_start_seeded);
+    assert_eq!(seeded.processed, 0);
+
+    let ingested =
+        run_rest_ingest_once(&rest, &pool, "reconnect-source", &pipeline, &[34235], 50, 1)
+            .await
+            .expect("second REST ingest should enqueue new event");
+    assert!(!ingested.cold_start_seeded);
+    assert_eq!(ingested.processed, 1);
+
+    // Enqueue an unlinked author's event to cover QueueDecision::Skip while advancing the cursor.
+    let unlinked_keypair = Keypair::new(&secp, &mut OsRng);
+    let skipped_event = make_video_event(
+        &unlinked_keypair,
+        1_700_200_020,
+        "https://blossom.example/skipped.mp4",
+        &"d".repeat(64),
+    );
+    enqueue_live_event(&pool, "reconnect-source", &pipeline, &skipped_event)
+        .await
+        .expect("skipped event should still advance cursor");
+
+    let mut conn = pool
+        .get()
+        .expect("final verification checkout should succeed");
+    let offset = get_ingest_offset(&mut conn, "reconnect-source")
+        .expect("offset lookup should succeed")
+        .expect("offset should exist");
+    assert_eq!(offset.last_event_id, skipped_event.id);
+}
+
+enum HeartbeatPublishMode {
+    WaitForLeaseExtension {
+        pool: SharedConnection,
+        event_id: String,
+        observed_leases: Arc<Mutex<Vec<DateTime<Utc>>>>,
+    },
+    WaitForLeaseSteal {
+        entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        stolen_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        post_steal_heartbeat_wait: Duration,
+    },
+}
+
+struct HeartbeatTestPublisher {
+    mode: HeartbeatPublishMode,
+}
+
+impl HeartbeatTestPublisher {
+    fn current_lease(pool: &SharedConnection, event_id: &str) -> DateTime<Utc> {
+        let mut conn = pool.get().expect("test pool checkout should succeed");
+        get_publish_job(&mut conn, event_id)
+            .expect("publish job query should succeed")
+            .expect("in-progress publish job should exist")
+            .lease_expires_at
+            .expect("in-progress publish job should have lease_expires_at")
+    }
+}
+
+#[async_trait]
+impl PdsPublisher for HeartbeatTestPublisher {
+    async fn create_record(
+        &self,
+        did: &str,
+        collection: &str,
+        _record: &serde_json::Value,
+    ) -> Result<String> {
+        Ok(format!("at://{did}/{collection}/heartbeat-rkey"))
+    }
+
+    async fn put_record(
+        &self,
+        did: &str,
+        collection: &str,
+        rkey: &str,
+        _record: &serde_json::Value,
+    ) -> Result<String> {
+        match &self.mode {
+            HeartbeatPublishMode::WaitForLeaseExtension {
+                pool,
+                event_id,
+                observed_leases,
+            } => {
+                let initial_lease = Self::current_lease(pool, event_id);
+                observed_leases.lock().unwrap().push(initial_lease);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let current = Self::current_lease(pool, event_id);
+                    if current > initial_lease {
+                        observed_leases.lock().unwrap().push(current);
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "heartbeat did not extend lease_expires_at past {initial_lease}"
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            HeartbeatPublishMode::WaitForLeaseSteal {
+                entered_tx,
+                stolen_rx,
+                post_steal_heartbeat_wait,
+            } => {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = stolen_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("stolen_rx should be available");
+                rx.await
+                    .expect("stealer task should confirm lease_owner change");
+                tokio::time::sleep(*post_steal_heartbeat_wait).await;
+            }
+        }
+        Ok(format!("at://{did}/{collection}/{rkey}"))
+    }
+
+    async fn delete_record(&self, _did: &str, _collection: &str, _rkey: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
+    let _guard = test_db_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+    let connection = shared_connection(&database_url);
+
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let event = make_profile_event(&keypair, 1_700_200_100, "Heartbeat User");
+    {
+        let mut conn = connection.get().unwrap();
+        insert_ready_account(
+            &mut conn,
+            &event.pubkey,
+            "did:plc:heartbeat",
+            "heartbeat.divine.video",
+        );
+    }
+
+    let observed_leases = Arc::new(Mutex::new(Vec::new()));
+    let pipeline = BridgePipeline::new(
+        DbAccountStore::new(connection.clone()),
+        DbRecordStore::new(connection.clone()),
+        NoopBlobFetcher,
+        NoopBlobUploader,
+        HeartbeatTestPublisher {
+            mode: HeartbeatPublishMode::WaitForLeaseExtension {
+                pool: connection.clone(),
+                event_id: event.id.clone(),
+                observed_leases: Arc::clone(&observed_leases),
+            },
+        },
+    );
+
+    enqueue_live_event(&connection, "heartbeat-source", &pipeline, &event)
+        .await
+        .expect("profile event should enqueue");
+
+    let result = run_publish_worker_once_with_heartbeat(
+        &connection,
+        &pipeline,
+        divine_bridge_types::PublishJobSource::Live,
+        "heartbeat-worker",
+        Duration::from_millis(20),
+    )
+    .await
+    .expect("worker with active heartbeat should complete");
+    assert!(matches!(
+        result,
+        WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
+    ));
+    let leases = observed_leases.lock().unwrap();
+    assert_eq!(
+        leases.len(),
+        2,
+        "expected initial and post-heartbeat leases"
+    );
+    assert!(
+        leases[1] > leases[0],
+        "heartbeat should extend lease_expires_at in Postgres ({} > {})",
+        leases[1],
+        leases[0]
+    );
+    drop(leases);
+
+    // Also verify the heartbeat loop stops cleanly when another worker takes the lease.
+    let stolen_keypair = Keypair::new(&secp, &mut OsRng);
+    let stolen_event = make_profile_event(&stolen_keypair, 1_700_200_101, "Lost Lease User");
+    {
+        let mut conn = connection.get().unwrap();
+        insert_ready_account(
+            &mut conn,
+            &stolen_event.pubkey,
+            "did:plc:heartbeat-lost",
+            "heartbeat-lost.divine.video",
+        );
+    }
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stolen_tx, stolen_rx) = tokio::sync::oneshot::channel::<()>();
+    let steal_pipeline = BridgePipeline::new(
+        DbAccountStore::new(connection.clone()),
+        DbRecordStore::new(connection.clone()),
+        NoopBlobFetcher,
+        NoopBlobUploader,
+        HeartbeatTestPublisher {
+            mode: HeartbeatPublishMode::WaitForLeaseSteal {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                stolen_rx: Mutex::new(Some(stolen_rx)),
+                post_steal_heartbeat_wait: Duration::from_millis(40),
+            },
+        },
+    );
+    enqueue_live_event(
+        &connection,
+        "heartbeat-source",
+        &steal_pipeline,
+        &stolen_event,
+    )
+    .await
+    .expect("second profile event should enqueue");
+    let stealer_pool = connection.clone();
+    let stolen_id = stolen_event.id.clone();
+    let stealer = tokio::spawn(async move {
+        entered_rx
+            .await
+            .expect("publish should signal once job is in_progress");
+        let mut conn = stealer_pool.get().unwrap();
+        let stolen = diesel::sql_query(
+            "WITH writer_fence AS MATERIALIZED (
+                SELECT set_config('divine_sky.writer_epoch', '2', true)
+             )
+             UPDATE publish_jobs
+             SET lease_owner = 'other-worker'
+             FROM writer_fence
+             WHERE nostr_event_id = $1
+               AND state = 'in_progress'
+               AND lease_owner <> 'other-worker'",
+        )
+        .bind::<diesel::sql_types::Text, _>(&stolen_id)
+        .execute(&mut conn)
+        .unwrap();
+        assert_eq!(
+            stolen, 1,
+            "stealer should take ownership of in-progress job"
+        );
+        let _ = stolen_tx.send(());
+    });
+
+    let lost_err = run_publish_worker_once_with_heartbeat(
+        &connection,
+        &steal_pipeline,
+        divine_bridge_types::PublishJobSource::Live,
+        "heartbeat-worker-lost",
+        Duration::from_millis(15),
+    )
+    .await
+    .expect_err("losing lease mid-publish should reject completion write");
+    stealer.await.expect("stealer task should succeed");
+    assert!(lost_err.to_string().contains("lease lost"));
+}
+
+#[tokio::test]
+async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
+    let _guard = test_db_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let seed_event = make_video_event(
+        &keypair,
+        1_700_200_200,
+        "https://blossom.example/service-seed.mp4",
+        &"e".repeat(64),
+    );
+
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "videos": [{ "event": seed_event }],
+                "next_cursor": null,
+                "has_more": false
+            })
+            .to_string(),
+        )
+        .expect_at_least(2)
+        .create_async()
+        .await;
+
+    let config = BridgeConfig {
+        relay_url: "wss://relay.example.com".to_string(),
+        relay_rest_url: server.url(),
+        relay_poll_interval_secs: 1,
+        pds_url: "http://127.0.0.1:1".to_string(),
+        pds_auth_token: "test-token".to_string(),
+        blossom_url: "http://127.0.0.1:1".to_string(),
+        database_url: database_url.clone(),
+        s3_endpoint: "http://127.0.0.1:1".to_string(),
+        s3_bucket: "test-bucket".to_string(),
+        relay_source_name: "service-smoke-source".to_string(),
+        health_bind_addr: "127.0.0.1:0".to_string(),
+        plc_directory_url: "http://127.0.0.1:1".to_string(),
+        handle_domain: "divine.video".to_string(),
+        plc_recovery_rotation_did_keys: Vec::new(),
+        account_email_domain: "divine.video".to_string(),
+        provisioning_bearer_token: "test-token".to_string(),
+        video_service_url: "http://127.0.0.1:1".to_string(),
+        video_service_enabled: false,
+        video_service_poll_timeout_secs: 5,
+        video_service_poll_interval_ms: 100,
+        watchdog_enabled: false,
+        watchdog_interval_secs: 30,
+    };
+
+    let pool = shared_connection(&database_url);
+    let verify_pool = pool.clone();
+    let health = RuntimeHealthState::new();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let service_health = health.clone();
+    let handle = tokio::spawn(async move {
+        run_service_with_pool_until(&config, pool, service_health, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Wait deterministically until all four loops have completed at least one tick
+    // AND REST ingest has persisted the seeded cursor in Postgres while the service
+    // task remains alive.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let components = [
+        RuntimeComponent::RestIngest,
+        RuntimeComponent::LiveWorker,
+        RuntimeComponent::BackfillWorker,
+        RuntimeComponent::BackfillPlanner,
+    ];
+    loop {
+        if handle.is_finished() {
+            let early = handle.await;
+            panic!("service task exited prematurely before shutdown: {early:?}");
+        }
+        let all_loops_succeeded = components
+            .iter()
+            .all(|&component| health.component_success_count(component) >= 1);
+        let cursor_seeded = {
+            let mut conn = verify_pool
+                .get()
+                .expect("verification pool checkout should succeed");
+            get_ingest_offset(&mut conn, "service-smoke-source")
+                .expect("offset query should succeed")
+                .is_some_and(|offset| offset.last_event_id == seed_event.id)
+        };
+        if all_loops_succeeded && cursor_seeded && mock.matched_async().await {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "all four pooled runtime loops and REST ingest poll should complete while service is alive"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        !handle.is_finished(),
+        "service task should still be running after completing loops and ingest poll"
+    );
+    assert!(
+        mock.matched_async().await,
+        "REST ingest poll should have succeeded while service task is alive"
+    );
+    {
+        let mut conn = verify_pool
+            .get()
+            .expect("verification pool checkout should succeed");
+        let offset = get_ingest_offset(&mut conn, "service-smoke-source")
+            .expect("offset query should succeed")
+            .expect("REST ingest should have persisted cursor while service is alive");
+        assert_eq!(offset.last_event_id, seed_event.id);
+    }
+    assert!(
+        health.is_ready(),
+        "pooled runtime loops should remain ready"
+    );
+    for component in components {
+        assert!(
+            health.component_success_count(component) >= 1,
+            "component {component:?} should have completed at least one iteration"
+        );
+        assert_eq!(
+            health.component_consecutive_failures(component),
+            0,
+            "component {component:?} should have zero failures"
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    handle
+        .await
+        .expect("service task should join cleanly")
+        .expect("service shutdown should return Ok");
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn run_service_with_state_returns_error_for_unreachable_database() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let config = BridgeConfig {
+        relay_url: "wss://relay.example.com".to_string(),
+        relay_rest_url: "http://127.0.0.1:1".to_string(),
+        relay_poll_interval_secs: 1,
+        pds_url: "http://127.0.0.1:1".to_string(),
+        pds_auth_token: "test-token".to_string(),
+        blossom_url: "http://127.0.0.1:1".to_string(),
+        database_url: format!("postgres://127.0.0.1:{}/divine_bridge", addr.port()),
+        s3_endpoint: "http://127.0.0.1:1".to_string(),
+        s3_bucket: "test-bucket".to_string(),
+        relay_source_name: "unreachable-db-source".to_string(),
+        health_bind_addr: "127.0.0.1:0".to_string(),
+        plc_directory_url: "http://127.0.0.1:1".to_string(),
+        handle_domain: "divine.video".to_string(),
+        plc_recovery_rotation_did_keys: Vec::new(),
+        account_email_domain: "divine.video".to_string(),
+        provisioning_bearer_token: "test-token".to_string(),
+        video_service_url: "http://127.0.0.1:1".to_string(),
+        video_service_enabled: false,
+        video_service_poll_timeout_secs: 5,
+        video_service_poll_interval_ms: 100,
+        watchdog_enabled: false,
+        watchdog_interval_secs: 30,
+    };
+
+    let err = run_service_with_state(&config, RuntimeHealthState::new())
+        .await
+        .expect_err("unreachable database should fail startup pool build");
+    assert!(err.to_string().contains("connection pool"));
 }

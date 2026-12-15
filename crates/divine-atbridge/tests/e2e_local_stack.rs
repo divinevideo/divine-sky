@@ -3,6 +3,8 @@
 // guard is a plain marker lock (no data), so holding it across await is safe.
 #![allow(clippy::await_holding_lock)]
 
+mod common;
+
 use std::fs;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -113,8 +115,10 @@ fn execute_batch(conn: &mut PgConnection, sql: &str) {
 }
 
 fn reset_database(database_url: &str) {
+    let expected_db = common::assert_disposable_local_test_database(database_url);
     let mut conn =
         PgConnection::establish(database_url).expect("test database should be reachable");
+    common::assert_connected_test_database(&mut conn, &expected_db);
     execute_batch(
         &mut conn,
         include_str!("../../../migrations/001_bridge_tables/down.sql"),
@@ -143,9 +147,13 @@ fn test_db_lock() -> &'static Mutex<()> {
 }
 
 fn shared_connection(database_url: &str) -> SharedConnection {
-    Arc::new(Mutex::new(
-        PgConnection::establish(database_url).expect("test database should be reachable"),
-    ))
+    diesel::r2d2::Pool::builder()
+        .max_size(4)
+        .min_idle(Some(0))
+        .build(diesel::r2d2::ConnectionManager::<PgConnection>::new(
+            database_url,
+        ))
+        .expect("test database pool should build")
 }
 
 fn insert_ready_account(conn: &mut PgConnection, nostr_pubkey: &str, did: &str, handle: &str) {
@@ -394,7 +402,7 @@ async fn e2e_local_stack_scheduler_publishes_profiles_posts_and_deletes() {
     );
     let delete_event = make_delete_event(&keypair, 1_700_000_102, &publish_event.id);
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &publish_event.pubkey,
@@ -447,7 +455,7 @@ async fn e2e_local_stack_scheduler_publishes_profiles_posts_and_deletes() {
         .await
         .expect("delete event should enqueue/cancel");
     let delete_job = {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         get_publish_job(&mut conn, &delete_event.id)
             .expect("delete job lookup should succeed")
             .expect("delete execution job should be queued")
@@ -467,7 +475,7 @@ async fn e2e_local_stack_scheduler_publishes_profiles_posts_and_deletes() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &delete_event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let published_mapping = get_record_mapping(&mut conn, &publish_event.id)
         .expect("publish mapping lookup should succeed")
         .expect("publish mapping should exist");
@@ -499,4 +507,8 @@ async fn e2e_local_stack_scheduler_publishes_profiles_posts_and_deletes() {
     video_create.assert_async().await;
     profile_put.assert_async().await;
     delete_mock.assert_async().await;
+
+    drop(conn);
+    drop(pipeline);
+    drop(connection);
 }
