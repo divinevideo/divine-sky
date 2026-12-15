@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +30,29 @@ use crate::provisioner::{
 
 const DEGRADED_FAILURE_THRESHOLD: u32 = 3;
 
+/// Independent runtime loops that contribute to `/health/ready`.
+///
+/// Tracking failure streaks per component prevents two opposite failure modes:
+/// 1. A single transient blip hitting multiple loops once each cannot sum
+///    across components to prematurely flip readiness to `503`.
+/// 2. One healthy loop (such as REST ingest) cannot clear another loop's
+///    sustained failure streak and mask a stalled worker or cause 200/503
+///    readiness flapping.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum RuntimeComponent {
+    General,
+    RestIngest,
+    LiveWorker,
+    BackfillWorker,
+    BackfillPlanner,
+}
+
+#[derive(Default)]
+struct ComponentHealth {
+    consecutive_failures: u32,
+    degraded: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct RuntimeHealthState {
     inner: Arc<Mutex<RuntimeHealthInner>>,
@@ -36,8 +60,7 @@ pub struct RuntimeHealthState {
 
 #[derive(Default)]
 struct RuntimeHealthInner {
-    consecutive_readiness_failures: u32,
-    degraded: bool,
+    components: HashMap<RuntimeComponent, ComponentHealth>,
     last_error: Option<String>,
     watchdog: WatchdogMetrics,
 }
@@ -60,11 +83,21 @@ impl RuntimeHealthState {
     }
 
     pub fn record_relay_failure(&self, error: impl Into<String>) {
-        self.record_readiness_failure(error.into());
+        self.record_component_failure(RuntimeComponent::General, error);
     }
 
     pub fn record_runtime_failure(&self, error: impl Into<String>) {
-        self.record_readiness_failure(error.into());
+        self.record_component_failure(RuntimeComponent::General, error);
+    }
+
+    pub fn record_component_failure(&self, component: RuntimeComponent, error: impl Into<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.components.entry(component).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= DEGRADED_FAILURE_THRESHOLD {
+            entry.degraded = true;
+        }
+        inner.last_error = Some(error.into());
     }
 
     pub fn record_processing_failure(&self, error: impl Into<String>) {
@@ -73,14 +106,26 @@ impl RuntimeHealthState {
     }
 
     pub fn record_success(&self) {
+        self.record_component_success(RuntimeComponent::General);
+    }
+
+    pub fn record_component_success(&self, component: RuntimeComponent) {
         let mut inner = self.inner.lock().unwrap();
-        inner.consecutive_readiness_failures = 0;
-        inner.degraded = false;
-        inner.last_error = None;
+        let entry = inner.components.entry(component).or_default();
+        entry.consecutive_failures = 0;
+        entry.degraded = false;
+        if inner.components.values().all(|state| !state.degraded) {
+            inner.last_error = None;
+        }
     }
 
     pub fn is_ready(&self) -> bool {
-        !self.inner.lock().unwrap().degraded
+        self.inner
+            .lock()
+            .unwrap()
+            .components
+            .values()
+            .all(|state| !state.degraded)
     }
 
     /// Replace the latest watchdog gauge readings.
@@ -94,19 +139,23 @@ impl RuntimeHealthState {
     }
 
     pub fn next_retry_delay(&self) -> Duration {
-        let failures = self.inner.lock().unwrap().consecutive_readiness_failures;
+        self.next_component_retry_delay(RuntimeComponent::General)
+    }
+
+    pub fn next_component_retry_delay(&self, component: RuntimeComponent) -> Duration {
+        let failures = self.component_consecutive_failures(component);
         let exponent = failures.min(5);
         Duration::from_secs(2u64.saturating_pow(exponent.max(1)))
     }
 
-    fn record_readiness_failure(&self, error: String) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.consecutive_readiness_failures =
-            inner.consecutive_readiness_failures.saturating_add(1);
-        inner.last_error = Some(error);
-        if inner.consecutive_readiness_failures >= DEGRADED_FAILURE_THRESHOLD {
-            inner.degraded = true;
-        }
+    pub fn component_consecutive_failures(&self, component: RuntimeComponent) -> u32 {
+        self.inner
+            .lock()
+            .unwrap()
+            .components
+            .get(&component)
+            .map(|state| state.consecutive_failures)
+            .unwrap_or(0)
     }
 }
 

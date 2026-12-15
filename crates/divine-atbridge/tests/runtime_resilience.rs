@@ -5,23 +5,30 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use diesel::connection::SimpleConnection;
+use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::Connection;
 use diesel::PgConnection;
 use diesel::RunQueryDsl;
+use divine_atbridge::config::BridgeConfig;
+use divine_atbridge::funnelcake_rest::FunnelcakeRestClient;
+use divine_atbridge::health::RuntimeHealthState;
 use divine_atbridge::nostr_consumer::{NostrConsumer, RelayConnection};
 use divine_atbridge::pipeline::{
-    AccountLink, AccountStore, BlobFetcher, BlobUploader, BridgePipeline, PdsPublisher,
-    PublishedRecord, RecordMapping, RecordStore,
+    AccountLink, AccountStore, AssetManifestRecord, BlobFetcher, BlobUploader, BridgePipeline,
+    PdsPublisher, PublishedRecord, RecordMapping, RecordStore,
 };
+use divine_atbridge::publisher::SessionProvider;
 use divine_atbridge::run_bridge_session;
 use divine_atbridge::runtime::{
-    enqueue_live_event, run_publish_worker_once, DbAccountStore, DbRecordStore, SharedConnection,
-    WorkerRunResult,
+    enqueue_live_event, run_publish_worker_once, run_publish_worker_once_with_heartbeat,
+    run_rest_ingest_once, run_service_with_state, DbAccountStore, DbRecordStore, DbSessionProvider,
+    SharedConnection, WorkerRunResult,
 };
 use divine_bridge_db::models::NewPublishJob;
 use divine_bridge_db::{
@@ -135,9 +142,11 @@ fn test_db_lock() -> &'static Mutex<()> {
 }
 
 fn shared_connection(database_url: &str) -> SharedConnection {
-    Arc::new(Mutex::new(
-        PgConnection::establish(database_url).expect("test database should be reachable"),
-    ))
+    Pool::builder()
+        .max_size(4)
+        .min_idle(Some(0))
+        .build(ConnectionManager::<PgConnection>::new(database_url))
+        .expect("test database pool should build")
 }
 
 fn insert_ready_account(conn: &mut PgConnection, nostr_pubkey: &str, did: &str, handle: &str) {
@@ -512,7 +521,7 @@ async fn runtime_scheduler_persists_cursor_after_enqueue_before_publish_completi
     let keypair = Keypair::new(&secp, &mut OsRng);
     let event = make_profile_event(&keypair, 1_700_100_010, "Queued Before Failure");
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &event.pubkey,
@@ -534,7 +543,7 @@ async fn runtime_scheduler_persists_cursor_after_enqueue_before_publish_completi
         .expect("ingest should persist the queued job");
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         let offset = get_ingest_offset(&mut conn, "runtime-test")
             .expect("cursor lookup should succeed")
             .expect("cursor should exist after enqueue");
@@ -561,7 +570,7 @@ async fn runtime_scheduler_persists_cursor_after_enqueue_before_publish_completi
         WorkerRunResult::Failed { ref nostr_event_id, .. } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -588,7 +597,7 @@ async fn runtime_scheduler_runs_live_lane_without_waiting_for_backfill() {
     let backfill_event = make_profile_event(&backfill_keypair, 1_700_099_000, "Backfill Lane");
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &live_event.pubkey,
@@ -645,7 +654,7 @@ async fn runtime_scheduler_runs_live_lane_without_waiting_for_backfill() {
     ));
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         let live_job = get_publish_job(&mut conn, &live_event.id)
             .expect("live job lookup should succeed")
             .expect("live job should exist");
@@ -675,7 +684,7 @@ async fn runtime_scheduler_runs_live_lane_without_waiting_for_backfill() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &backfill_event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let backfill_job = get_publish_job(&mut conn, &backfill_event.id)
         .expect("backfill job lookup should succeed")
         .expect("backfill job should still exist");
@@ -699,7 +708,7 @@ async fn runtime_scheduler_reclaims_expired_worker_leases() {
     let event = make_profile_event(&keypair, 1_700_100_030, "Lease Recovery");
 
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &event.pubkey,
@@ -760,7 +769,7 @@ async fn runtime_scheduler_reclaims_expired_worker_leases() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -780,7 +789,7 @@ async fn publish_worker_marks_pipeline_skip_as_ineligible() {
     let keypair = Keypair::new(&secp, &mut OsRng);
     let event = make_profile_event(&keypair, 1_700_100_030, "Skipped Profile");
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         enqueue_publish_job(
             &mut conn,
             &NewPublishJob {
@@ -825,7 +834,7 @@ async fn publish_worker_marks_pipeline_skip_as_ineligible() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -847,7 +856,7 @@ async fn publish_worker_marks_already_processed_skip_as_published() {
     let keypair = Keypair::new(&secp, &mut OsRng);
     let event = make_profile_event(&keypair, 1_700_100_031, "Already Processed Profile");
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         enqueue_publish_job(
             &mut conn,
             &NewPublishJob {
@@ -902,7 +911,7 @@ async fn publish_worker_marks_already_processed_skip_as_published() {
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let job = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should succeed")
         .expect("job should still exist");
@@ -930,7 +939,7 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
         &sha256,
     );
     {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         insert_ready_account(
             &mut conn,
             &event.pubkey,
@@ -969,7 +978,7 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
     assert!(matches!(first, WorkerRunResult::Failed { .. }));
 
     let (reserved_rkey, prepared_record) = {
-        let mut conn = connection.lock().unwrap();
+        let mut conn = connection.get().unwrap();
         let job = get_publish_job(&mut conn, &event.id)
             .expect("job lookup should work")
             .expect("job should exist");
@@ -1001,7 +1010,7 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
     assert_eq!(*fetch_calls.lock().unwrap(), 1, "retry must not refetch");
     assert_eq!(*upload_calls.lock().unwrap(), 1, "retry must not reupload");
 
-    let mut conn = connection.lock().unwrap();
+    let mut conn = connection.get().unwrap();
     let completed = get_publish_job(&mut conn, &event.id)
         .expect("job lookup should work")
         .expect("job should exist");
@@ -1015,4 +1024,332 @@ async fn pds_commit_then_lost_response_reuses_prepared_record_without_duplicate_
         .expect("mapping lookup should work")
         .expect("recovery must persist mapping");
     assert_eq!(mapping.rkey, reserved_rkey);
+}
+
+#[derive(diesel::QueryableByName)]
+struct BackendPidRow {
+    #[diesel(sql_type = diesel::sql_types::Int4)]
+    pid: i32,
+}
+
+#[tokio::test]
+async fn pooled_runtime_recovers_after_postgres_backend_termination() {
+    let _guard = test_db_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    // Single-slot pool guarantees the next checkout hits the terminated backend
+    // and must transparently discard and reconnect it.
+    let pool: SharedConnection = Pool::builder()
+        .max_size(1)
+        .min_idle(Some(0))
+        .build(ConnectionManager::<PgConnection>::new(&database_url))
+        .expect("single-slot test pool should build");
+
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let event = make_video_event(
+        &keypair,
+        1_700_200_010,
+        "https://blossom.example/reconnect.mp4",
+        &"a".repeat(64),
+    );
+    let did = "did:plc:reconnect-test";
+
+    let pid = {
+        let mut conn = pool.get().expect("initial checkout should succeed");
+        insert_ready_account(&mut conn, &event.pubkey, did, "reconnect.divine.video");
+        diesel::sql_query("SELECT pg_backend_pid() AS pid")
+            .get_result::<BackendPidRow>(&mut conn)
+            .expect("backend pid lookup should succeed")
+            .pid
+    };
+
+    // Simulate a Cloud SQL restart / network drop by terminating the pooled backend.
+    {
+        let mut admin =
+            PgConnection::establish(&database_url).expect("admin connection should succeed");
+        diesel::sql_query("SELECT pg_terminate_backend($1)")
+            .bind::<diesel::sql_types::Int4, _>(pid)
+            .execute(&mut admin)
+            .expect("pg_terminate_backend should succeed");
+    }
+
+    let account_store = DbAccountStore::new(pool.clone());
+    let link = account_store
+        .get_account_link(&event.pubkey)
+        .await
+        .expect("pooled account lookup should reconnect after backend termination")
+        .expect("linked account should be found");
+    assert_eq!(link.did, did);
+
+    let session_provider = DbSessionProvider::new(pool.clone());
+    session_provider
+        .store_session(did, "access-jwt-1", "refresh-jwt-1")
+        .await
+        .expect("pooled session write should succeed");
+    assert_eq!(
+        session_provider
+            .access_token(did)
+            .await
+            .expect("access token lookup should succeed")
+            .as_deref(),
+        Some("access-jwt-1")
+    );
+    assert_eq!(
+        session_provider
+            .refresh_token(did)
+            .await
+            .expect("refresh token lookup should succeed")
+            .as_deref(),
+        Some("refresh-jwt-1")
+    );
+
+    let record_store = DbRecordStore::new(pool.clone());
+    record_store
+        .save_asset_manifest(AssetManifestRecord {
+            source_sha256: "b".repeat(64),
+            blossom_url: Some("https://blossom.example/reconnect.mp4".to_string()),
+            at_blob_cid: "bafkreireconnect".to_string(),
+            mime: "video/mp4".to_string(),
+            bytes: 1234,
+            is_derivative: false,
+        })
+        .await
+        .expect("pooled asset manifest write should succeed");
+    record_store
+        .save_record_mapping(RecordMapping {
+            nostr_event_id: "evt-status-check".to_string(),
+            at_uri: format!("at://{did}/app.bsky.feed.post/statusrkey"),
+            did: did.to_string(),
+            collection: "app.bsky.feed.post".to_string(),
+            rkey: "statusrkey".to_string(),
+            deleted: false,
+        })
+        .await
+        .expect("pooled record mapping write should succeed");
+    record_store
+        .update_record_mapping_status(
+            "evt-status-check",
+            Some("bafy-cid-1"),
+            RecordStatus::Published,
+        )
+        .await
+        .expect("pooled status update should succeed");
+
+    let mut server = mockito::Server::new_async().await;
+    let seed_event = make_video_event(
+        &keypair,
+        1_700_200_000,
+        "https://blossom.example/seed.mp4",
+        &"c".repeat(64),
+    );
+    let _cold_start_mock = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "videos": [{ "event": seed_event }],
+                "next_cursor": null,
+                "has_more": false
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _live_mock = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "videos": [{ "event": event }],
+                "next_cursor": null,
+                "has_more": false
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let rest = FunnelcakeRestClient::new(server.url());
+    let pipeline = build_runtime_pipeline(pool.clone(), FlakyPublisher::default());
+
+    let seeded = run_rest_ingest_once(&rest, &pool, "reconnect-source", &pipeline, &[34235], 50, 1)
+        .await
+        .expect("cold start REST ingest should seed cursor");
+    assert!(seeded.cold_start_seeded);
+    assert_eq!(seeded.processed, 0);
+
+    let ingested =
+        run_rest_ingest_once(&rest, &pool, "reconnect-source", &pipeline, &[34235], 50, 1)
+            .await
+            .expect("second REST ingest should enqueue new event");
+    assert!(!ingested.cold_start_seeded);
+    assert_eq!(ingested.processed, 1);
+
+    let mut conn = pool
+        .get()
+        .expect("final verification checkout should succeed");
+    let offset = get_ingest_offset(&mut conn, "reconnect-source")
+        .expect("offset lookup should succeed")
+        .expect("offset should exist");
+    assert_eq!(offset.last_event_id, event.id);
+}
+
+struct SlowPublisher {
+    delay: Duration,
+}
+
+#[async_trait]
+impl PdsPublisher for SlowPublisher {
+    async fn create_record(
+        &self,
+        did: &str,
+        collection: &str,
+        _record: &serde_json::Value,
+    ) -> Result<String> {
+        tokio::time::sleep(self.delay).await;
+        Ok(format!("at://{did}/{collection}/slow-rkey"))
+    }
+
+    async fn put_record(
+        &self,
+        did: &str,
+        collection: &str,
+        rkey: &str,
+        _record: &serde_json::Value,
+    ) -> Result<String> {
+        tokio::time::sleep(self.delay).await;
+        Ok(format!("at://{did}/{collection}/{rkey}"))
+    }
+
+    async fn delete_record(&self, _did: &str, _collection: &str, _rkey: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
+    let _guard = test_db_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+    let connection = shared_connection(&database_url);
+
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let event = make_profile_event(&keypair, 1_700_200_100, "Heartbeat User");
+    {
+        let mut conn = connection.get().unwrap();
+        insert_ready_account(
+            &mut conn,
+            &event.pubkey,
+            "did:plc:heartbeat",
+            "heartbeat.divine.video",
+        );
+    }
+
+    let pipeline = BridgePipeline::new(
+        DbAccountStore::new(connection.clone()),
+        DbRecordStore::new(connection.clone()),
+        NoopBlobFetcher,
+        NoopBlobUploader,
+        SlowPublisher {
+            delay: Duration::from_millis(80),
+        },
+    );
+
+    enqueue_live_event(&connection, "heartbeat-source", &pipeline, &event)
+        .await
+        .expect("profile event should enqueue");
+
+    let result = run_publish_worker_once_with_heartbeat(
+        &connection,
+        &pipeline,
+        divine_bridge_types::PublishJobSource::Live,
+        "heartbeat-worker",
+        Duration::from_millis(20),
+    )
+    .await
+    .expect("worker with active heartbeat should complete");
+    assert!(matches!(
+        result,
+        WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
+    ));
+}
+
+#[tokio::test]
+async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
+    let _guard = test_db_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    let mut server = mockito::Server::new_async().await;
+    let _mock = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"videos":[],"next_cursor":null,"has_more":false}"#)
+        .create_async()
+        .await;
+
+    let config = BridgeConfig {
+        relay_url: "wss://relay.example.com".to_string(),
+        relay_rest_url: server.url(),
+        relay_poll_interval_secs: 1,
+        pds_url: "http://127.0.0.1:1".to_string(),
+        pds_auth_token: "test-token".to_string(),
+        blossom_url: "http://127.0.0.1:1".to_string(),
+        database_url,
+        s3_endpoint: "http://127.0.0.1:1".to_string(),
+        s3_bucket: "test-bucket".to_string(),
+        relay_source_name: "service-smoke-source".to_string(),
+        health_bind_addr: "127.0.0.1:0".to_string(),
+        plc_directory_url: "http://127.0.0.1:1".to_string(),
+        handle_domain: "divine.video".to_string(),
+        plc_recovery_rotation_did_keys: Vec::new(),
+        account_email_domain: "divine.video".to_string(),
+        provisioning_bearer_token: "test-token".to_string(),
+        video_service_url: "http://127.0.0.1:1".to_string(),
+        video_service_enabled: false,
+        video_service_poll_timeout_secs: 5,
+        video_service_poll_interval_ms: 100,
+        watchdog_enabled: false,
+        watchdog_interval_secs: 30,
+    };
+
+    let health = RuntimeHealthState::new();
+    let service_health = health.clone();
+    let handle = tokio::spawn(async move {
+        let _ = run_service_with_state(&config, service_health).await;
+    });
+
+    // Wait deterministically for the REST ingest poll loop to hit the mock server.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !_mock.matched_async().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "REST ingest loop should poll the mock endpoint"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        health.is_ready(),
+        "pooled runtime loops should remain ready"
+    );
+
+    handle.abort();
+    let _ = handle.await;
 }

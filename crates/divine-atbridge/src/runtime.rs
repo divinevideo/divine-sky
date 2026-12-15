@@ -1,30 +1,29 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use diesel::Connection;
-use diesel::PgConnection;
 use divine_bridge_db::models::{
     AccountLinkLifecycleRow, NewAssetManifestEntry, NewPublishJob, NewRecordMapping, PublishJob,
     UpsertIngestOffset,
 };
 use divine_bridge_db::{
-    cancel_publish_job, claim_next_backfill_job, claim_next_live_job, enqueue_publish_job,
-    get_account_link_lifecycle, get_account_pds_access_jwt_by_did,
+    build_pool, cancel_publish_job, claim_next_backfill_job, claim_next_live_job,
+    enqueue_publish_job, get_account_link_lifecycle, get_account_pds_access_jwt_by_did,
     get_account_pds_refresh_jwt_by_did, get_ingest_offset, get_publish_job, get_record_mapping,
     insert_asset, insert_record_mapping, mark_publish_job_completed_for_owner,
     mark_publish_job_failed_for_owner, mark_publish_job_ineligible_for_owner,
     renew_publish_job_lease, reserve_publish_job_prepared_record, reserve_publish_job_rkey,
     store_account_pds_session_by_did,
     update_record_mapping_status as update_record_mapping_status_query, upsert_ingest_offset,
+    DbPool, PooledConn,
 };
 use divine_bridge_types::{NostrEvent, PublishJobSource, PublishState, RecordStatus};
 
 use crate::backfill_planner::{BackfillPlanner, BackfillRelayConnector};
 use crate::config::BridgeConfig;
 use crate::config::{DEFAULT_BACKFILL_BATCH_SIZE, DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS};
-use crate::health::RuntimeHealthState;
+use crate::health::{RuntimeComponent, RuntimeHealthState};
 use crate::nostr_consumer::WebSocketRelayConnection;
 use crate::pipeline::{
     AccountLink, AccountStore, AssetManifestRecord, BridgePipeline, HttpBlobFetcher, ProcessResult,
@@ -34,7 +33,115 @@ use crate::publisher::PdsClient;
 use crate::tid::next_tid;
 use crate::video_service::VideoServiceUploader;
 
-pub type SharedConnection = Arc<Mutex<PgConnection>>;
+pub type SharedConnection = DbPool;
+
+pub(crate) async fn run_db<T, F>(pool: &DbPool, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut PooledConn) -> Result<T> + Send + 'static,
+{
+    let pool = pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut conn = pool
+            .get()
+            .context("failed to acquire pooled database connection")?;
+        f(&mut conn)
+    })
+    .await
+    .context("database worker task failed")?
+}
+
+fn delay_interval(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker
+}
+
+fn worker_component(lane: PublishJobSource) -> RuntimeComponent {
+    match lane {
+        PublishJobSource::Live => RuntimeComponent::LiveWorker,
+        PublishJobSource::Backfill => RuntimeComponent::BackfillWorker,
+    }
+}
+
+fn handle_publish_worker_outcome(
+    lane: PublishJobSource,
+    health: &RuntimeHealthState,
+    outcome: Result<WorkerRunResult>,
+) -> Option<Duration> {
+    let component = worker_component(lane);
+    match outcome {
+        Ok(WorkerRunResult::Idle) | Ok(WorkerRunResult::Completed { .. }) => {
+            health.record_component_success(component);
+            None
+        }
+        Ok(WorkerRunResult::Failed {
+            nostr_event_id,
+            error,
+        }) => {
+            tracing::warn!(
+                lane = %lane,
+                nostr_event_id = %nostr_event_id,
+                error = %error,
+                "publish worker job failed"
+            );
+            health.record_component_success(component);
+            health.record_processing_failure(error);
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                lane = %lane,
+                error = %error,
+                "publish worker iteration failed"
+            );
+            health.record_component_failure(component, error.to_string());
+            Some(health.next_component_retry_delay(component))
+        }
+    }
+}
+
+fn handle_backfill_planner_outcome(health: &RuntimeHealthState, outcome: Result<()>) {
+    match outcome {
+        Ok(()) => health.record_component_success(RuntimeComponent::BackfillPlanner),
+        Err(error) => {
+            tracing::warn!(error = %error, "backfill planner run failed");
+            health.record_component_failure(RuntimeComponent::BackfillPlanner, error.to_string());
+        }
+    }
+}
+
+fn handle_rest_ingest_outcome(
+    source_name: &str,
+    rest_url: &str,
+    health: &RuntimeHealthState,
+    outcome: Result<RestIngestOutcome>,
+) {
+    match outcome {
+        Ok(outcome) => {
+            if outcome.cold_start_seeded {
+                tracing::info!(
+                    source = %source_name,
+                    "seeded REST ingest cursor (cold start); no history replayed"
+                );
+            } else if outcome.processed > 0 {
+                tracing::info!(
+                    processed = outcome.processed,
+                    "REST ingest enqueued new live events"
+                );
+            }
+            health.record_component_success(RuntimeComponent::RestIngest);
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                rest_url = %rest_url,
+                "REST ingest poll failed; will retry next tick"
+            );
+            health.record_component_failure(RuntimeComponent::RestIngest, error.to_string());
+        }
+    }
+}
 
 const DEFAULT_PUBLISH_JOB_LEASE_SECS: i64 = 600;
 const PUBLISH_JOB_HEARTBEAT_SECS: u64 = 60;
@@ -109,8 +216,11 @@ pub fn account_link_from_lifecycle_row(row: &AccountLinkLifecycleRow) -> Option<
 #[async_trait::async_trait]
 impl AccountStore for DbAccountStore {
     async fn get_account_link(&self, nostr_pubkey: &str) -> Result<Option<AccountLink>> {
-        let mut connection = self.connection.lock().unwrap();
-        let row = get_account_link_lifecycle(&mut connection, nostr_pubkey)?;
+        let nostr_pubkey = nostr_pubkey.to_string();
+        let row = run_db(&self.connection, move |conn| {
+            get_account_link_lifecycle(conn, &nostr_pubkey)
+        })
+        .await?;
         Ok(row.and_then(|row| account_link_from_lifecycle_row(&row)))
     }
 }
@@ -130,18 +240,29 @@ impl DbSessionProvider {
 #[async_trait::async_trait]
 impl crate::publisher::SessionProvider for DbSessionProvider {
     async fn access_token(&self, did: &str) -> Result<Option<String>> {
-        let mut connection = self.connection.lock().unwrap();
-        get_account_pds_access_jwt_by_did(&mut connection, did)
+        let did = did.to_string();
+        run_db(&self.connection, move |conn| {
+            get_account_pds_access_jwt_by_did(conn, &did)
+        })
+        .await
     }
 
     async fn refresh_token(&self, did: &str) -> Result<Option<String>> {
-        let mut connection = self.connection.lock().unwrap();
-        get_account_pds_refresh_jwt_by_did(&mut connection, did)
+        let did = did.to_string();
+        run_db(&self.connection, move |conn| {
+            get_account_pds_refresh_jwt_by_did(conn, &did)
+        })
+        .await
     }
 
     async fn store_session(&self, did: &str, access_jwt: &str, refresh_jwt: &str) -> Result<()> {
-        let mut connection = self.connection.lock().unwrap();
-        store_account_pds_session_by_did(&mut connection, did, access_jwt, refresh_jwt)
+        let did = did.to_string();
+        let access_jwt = access_jwt.to_string();
+        let refresh_jwt = refresh_jwt.to_string();
+        run_db(&self.connection, move |conn| {
+            store_account_pds_session_by_did(conn, &did, &access_jwt, &refresh_jwt)
+        })
+        .await
     }
 }
 
@@ -159,67 +280,80 @@ impl DbRecordStore {
 #[async_trait::async_trait]
 impl RecordStore for DbRecordStore {
     async fn is_event_processed(&self, event_id: &str) -> Result<bool> {
-        let mut connection = self.connection.lock().unwrap();
-        Ok(get_record_mapping(&mut connection, event_id)?.is_some()
-            || get_publish_job(&mut connection, event_id)?.is_some())
+        let event_id = event_id.to_string();
+        run_db(&self.connection, move |conn| {
+            Ok(get_record_mapping(conn, &event_id)?.is_some()
+                || get_publish_job(conn, &event_id)?.is_some())
+        })
+        .await
     }
 
     async fn save_record_mapping(&self, mapping: RecordMapping) -> Result<()> {
-        let mut connection = self.connection.lock().unwrap();
-        insert_record_mapping(
-            &mut connection,
-            &NewRecordMapping {
-                nostr_event_id: &mapping.nostr_event_id,
-                did: &mapping.did,
-                collection: &mapping.collection,
-                rkey: &mapping.rkey,
-                at_uri: &mapping.at_uri,
-                cid: None,
-                status: RecordStatus::Published.as_str(),
-            },
-        )?;
-        Ok(())
+        run_db(&self.connection, move |conn| {
+            insert_record_mapping(
+                conn,
+                &NewRecordMapping {
+                    nostr_event_id: &mapping.nostr_event_id,
+                    did: &mapping.did,
+                    collection: &mapping.collection,
+                    rkey: &mapping.rkey,
+                    at_uri: &mapping.at_uri,
+                    cid: None,
+                    status: RecordStatus::Published.as_str(),
+                },
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn get_mapping_by_nostr_id(&self, event_id: &str) -> Result<Option<RecordMapping>> {
-        let mut connection = self.connection.lock().unwrap();
-        Ok(
-            get_record_mapping(&mut connection, event_id)?.map(|mapping| RecordMapping {
-                nostr_event_id: mapping.nostr_event_id,
-                at_uri: mapping.at_uri,
-                did: mapping.did,
-                collection: mapping.collection,
-                rkey: mapping.rkey,
-                deleted: mapping.status == RecordStatus::Deleted.as_str(),
-            }),
-        )
+        let event_id = event_id.to_string();
+        run_db(&self.connection, move |conn| {
+            Ok(
+                get_record_mapping(conn, &event_id)?.map(|mapping| RecordMapping {
+                    nostr_event_id: mapping.nostr_event_id,
+                    at_uri: mapping.at_uri,
+                    did: mapping.did,
+                    collection: mapping.collection,
+                    rkey: mapping.rkey,
+                    deleted: mapping.status == RecordStatus::Deleted.as_str(),
+                }),
+            )
+        })
+        .await
     }
 
     async fn mark_deleted(&self, event_id: &str) -> Result<()> {
-        let mut connection = self.connection.lock().unwrap();
-        update_record_mapping_status_query(
-            &mut connection,
-            event_id,
-            None,
-            RecordStatus::Deleted.as_str(),
-        )?;
-        Ok(())
+        let event_id = event_id.to_string();
+        run_db(&self.connection, move |conn| {
+            update_record_mapping_status_query(
+                conn,
+                &event_id,
+                None,
+                RecordStatus::Deleted.as_str(),
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn save_asset_manifest(&self, entry: AssetManifestRecord) -> Result<()> {
-        let mut connection = self.connection.lock().unwrap();
-        insert_asset(
-            &mut connection,
-            &NewAssetManifestEntry {
-                source_sha256: &entry.source_sha256,
-                blossom_url: entry.blossom_url.as_deref(),
-                at_blob_cid: &entry.at_blob_cid,
-                mime: &entry.mime,
-                bytes: entry.bytes as i64,
-                is_derivative: entry.is_derivative,
-            },
-        )?;
-        Ok(())
+        run_db(&self.connection, move |conn| {
+            insert_asset(
+                conn,
+                &NewAssetManifestEntry {
+                    source_sha256: &entry.source_sha256,
+                    blossom_url: entry.blossom_url.as_deref(),
+                    at_blob_cid: &entry.at_blob_cid,
+                    mime: &entry.mime,
+                    bytes: entry.bytes as i64,
+                    is_derivative: entry.is_derivative,
+                },
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn reserve_prepared_record(
@@ -227,8 +361,11 @@ impl RecordStore for DbRecordStore {
         event_id: &str,
         candidate: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let mut connection = self.connection.lock().unwrap();
-        reserve_publish_job_prepared_record(&mut connection, event_id, &candidate)
+        let event_id = event_id.to_string();
+        run_db(&self.connection, move |conn| {
+            reserve_publish_job_prepared_record(conn, &event_id, &candidate)
+        })
+        .await
     }
 
     async fn update_record_mapping_status(
@@ -237,25 +374,28 @@ impl RecordStore for DbRecordStore {
         cid: Option<&str>,
         status: RecordStatus,
     ) -> Result<()> {
-        let mut connection = self.connection.lock().unwrap();
-        update_record_mapping_status_query(&mut connection, event_id, cid, status.as_str())?;
-        Ok(())
+        let event_id = event_id.to_string();
+        let cid = cid.map(str::to_string);
+        run_db(&self.connection, move |conn| {
+            update_record_mapping_status_query(conn, &event_id, cid.as_deref(), status.as_str())?;
+            Ok(())
+        })
+        .await
     }
 }
 
-fn establish_connection(database_url: &str) -> Result<SharedConnection> {
-    let connection =
-        PgConnection::establish(database_url).context("failed to connect to PostgreSQL")?;
-    Ok(Arc::new(Mutex::new(connection)))
+async fn load_relay_cursor(
+    connection: &SharedConnection,
+    source_name: &str,
+) -> Result<Option<i64>> {
+    let source_name = source_name.to_string();
+    run_db(connection, move |conn| {
+        Ok(get_ingest_offset(conn, &source_name)?.map(|offset| offset.last_created_at.timestamp()))
+    })
+    .await
 }
 
-fn load_relay_cursor(connection: &SharedConnection, source_name: &str) -> Result<Option<i64>> {
-    let mut connection = connection.lock().unwrap();
-    Ok(get_ingest_offset(&mut connection, source_name)?
-        .map(|offset| offset.last_created_at.timestamp()))
-}
-
-fn persist_relay_cursor(
+async fn persist_relay_cursor(
     connection: &SharedConnection,
     source_name: &str,
     event_id: &str,
@@ -263,16 +403,20 @@ fn persist_relay_cursor(
 ) -> Result<()> {
     let timestamp = DateTime::<Utc>::from_timestamp(created_at, 0)
         .context("relay event timestamp is out of range")?;
-    let mut connection = connection.lock().unwrap();
-    upsert_ingest_offset(
-        &mut connection,
-        &UpsertIngestOffset {
-            source_name,
-            last_event_id: event_id,
-            last_created_at: timestamp,
-        },
-    )?;
-    Ok(())
+    let source_name = source_name.to_string();
+    let event_id = event_id.to_string();
+    run_db(connection, move |conn| {
+        upsert_ingest_offset(
+            conn,
+            &UpsertIngestOffset {
+                source_name: &source_name,
+                last_event_id: &event_id,
+                last_created_at: timestamp,
+            },
+        )?;
+        Ok(())
+    })
+    .await
 }
 
 fn event_timestamp(created_at: i64) -> Result<DateTime<Utc>> {
@@ -332,31 +476,31 @@ where
 {
     let decision = pipeline.prepare_publish_job(event).await?;
 
-    {
-        let mut conn = connection.lock().unwrap();
-        match decision {
-            QueueDecision::Enqueue(job) => {
-                let queued = new_publish_job(&job, PublishJobSource::Live)?;
-                enqueue_publish_job(&mut conn, &queued)?;
-            }
-            QueueDecision::Cancel {
-                target_nostr_event_id,
-                tombstone_job,
-            } => {
-                let tombstone = new_publish_job(&tombstone_job, PublishJobSource::Live)?;
-                cancel_publish_job(&mut conn, &tombstone, Some("live delete replay"))?;
-
-                if get_record_mapping(&mut conn, &target_nostr_event_id)?.is_some() {
-                    let delete_job_envelope = delete_execution_envelope(&tombstone_job)?;
-                    let delete_job = new_publish_job(&delete_job_envelope, PublishJobSource::Live)?;
-                    enqueue_publish_job(&mut conn, &delete_job)?;
-                }
-            }
-            QueueDecision::Skip { .. } => {}
+    run_db(connection, move |conn| match decision {
+        QueueDecision::Enqueue(job) => {
+            let queued = new_publish_job(&job, PublishJobSource::Live)?;
+            enqueue_publish_job(conn, &queued)?;
+            Ok(())
         }
-    }
+        QueueDecision::Cancel {
+            target_nostr_event_id,
+            tombstone_job,
+        } => {
+            let tombstone = new_publish_job(&tombstone_job, PublishJobSource::Live)?;
+            cancel_publish_job(conn, &tombstone, Some("live delete replay"))?;
 
-    persist_relay_cursor(connection, relay_source_name, &event.id, event.created_at)
+            if get_record_mapping(conn, &target_nostr_event_id)?.is_some() {
+                let delete_job_envelope = delete_execution_envelope(&tombstone_job)?;
+                let delete_job = new_publish_job(&delete_job_envelope, PublishJobSource::Live)?;
+                enqueue_publish_job(conn, &delete_job)?;
+            }
+            Ok(())
+        }
+        QueueDecision::Skip { .. } => Ok(()),
+    })
+    .await?;
+
+    persist_relay_cursor(connection, relay_source_name, &event.id, event.created_at).await
 }
 
 /// Outcome of a single REST ingest poll.
@@ -409,7 +553,7 @@ where
     U: crate::pipeline::BlobUploader,
     P: crate::pipeline::PdsPublisher,
 {
-    let cursor = load_relay_cursor(connection, relay_source_name)?;
+    let cursor = load_relay_cursor(connection, relay_source_name).await?;
     let cold_start = cursor.is_none();
 
     let mut fetched: Vec<NostrEvent> = Vec::new();
@@ -450,7 +594,7 @@ where
 
     if cold_start {
         if let Some((created_at, id)) = &newest {
-            persist_relay_cursor(connection, relay_source_name, id, *created_at)?;
+            persist_relay_cursor(connection, relay_source_name, id, *created_at).await?;
         }
         return Ok(RestIngestOutcome {
             processed: 0,
@@ -470,6 +614,24 @@ where
     })
 }
 
+async fn renew_job_lease_once(
+    connection: &SharedConnection,
+    event_id: &str,
+    lease_owner: &str,
+) -> Result<bool> {
+    let event_id = event_id.to_string();
+    let lease_owner = lease_owner.to_string();
+    run_db(connection, move |conn| {
+        renew_publish_job_lease(
+            conn,
+            &event_id,
+            &lease_owner,
+            Utc::now() + chrono::Duration::seconds(DEFAULT_PUBLISH_JOB_LEASE_SECS),
+        )
+    })
+    .await
+}
+
 pub async fn run_publish_worker_once<A, R, F, U, P>(
     connection: &SharedConnection,
     pipeline: &BridgePipeline<A, R, F, U, P>,
@@ -483,54 +645,72 @@ where
     U: crate::pipeline::BlobUploader,
     P: crate::pipeline::PdsPublisher,
 {
+    run_publish_worker_once_with_heartbeat(
+        connection,
+        pipeline,
+        lane,
+        worker_name,
+        Duration::from_secs(PUBLISH_JOB_HEARTBEAT_SECS),
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn run_publish_worker_once_with_heartbeat<A, R, F, U, P>(
+    connection: &SharedConnection,
+    pipeline: &BridgePipeline<A, R, F, U, P>,
+    lane: PublishJobSource,
+    worker_name: &str,
+    heartbeat_interval: Duration,
+) -> Result<WorkerRunResult>
+where
+    A: AccountStore,
+    R: RecordStore,
+    F: crate::pipeline::BlobFetcher,
+    U: crate::pipeline::BlobUploader,
+    P: crate::pipeline::PdsPublisher,
+{
     let lease_owner = new_lease_owner_token(worker_name);
     let lease_expires_at = Utc::now() + chrono::Duration::seconds(DEFAULT_PUBLISH_JOB_LEASE_SECS);
-    let job = {
-        let mut conn = connection.lock().unwrap();
-        match lane {
-            PublishJobSource::Live => {
-                claim_next_live_job(&mut conn, &lease_owner, lease_expires_at)?
-            }
-            PublishJobSource::Backfill => {
-                claim_next_backfill_job(&mut conn, &lease_owner, lease_expires_at)?
-            }
-        }
-    };
+    let claim_owner = lease_owner.clone();
+    let job = run_db(connection, move |conn| match lane {
+        PublishJobSource::Live => claim_next_live_job(conn, &claim_owner, lease_expires_at),
+        PublishJobSource::Backfill => claim_next_backfill_job(conn, &claim_owner, lease_expires_at),
+    })
+    .await?;
 
     let Some(mut job) = job else {
         return Ok(WorkerRunResult::Idle);
     };
 
     if job.reserved_rkey.is_none() {
-        let reserved_rkey = {
-            let mut conn = connection.lock().unwrap();
-            reserve_publish_job_rkey(&mut conn, &job.nostr_event_id, &next_tid())?
-        };
+        let event_id = job.nostr_event_id.clone();
+        let reserved_rkey = run_db(connection, move |conn| {
+            reserve_publish_job_rkey(conn, &event_id, &next_tid())
+        })
+        .await?;
         job.reserved_rkey = Some(reserved_rkey);
     }
 
     let envelope = publish_job_envelope(&job);
-    let heartbeat_connection = Arc::clone(connection);
+    let heartbeat_connection = connection.clone();
     let heartbeat_event_id = job.nostr_event_id.clone();
     let heartbeat_owner = lease_owner.clone();
     let (stop_heartbeat, mut heartbeat_stopped) = tokio::sync::oneshot::channel::<()>();
     let heartbeat = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(PUBLISH_JOB_HEARTBEAT_SECS));
+        let mut interval = delay_interval(heartbeat_interval.max(Duration::from_millis(1)));
         interval.tick().await;
         loop {
             tokio::select! {
                 _ = &mut heartbeat_stopped => break,
                 _ = interval.tick() => {
-                    let renewed = {
-                        let mut conn = heartbeat_connection.lock().unwrap();
-                        renew_publish_job_lease(
-                            &mut conn,
-                            &heartbeat_event_id,
-                            &heartbeat_owner,
-                            Utc::now() + chrono::Duration::seconds(DEFAULT_PUBLISH_JOB_LEASE_SECS),
-                        )
-                    };
-                    match renewed {
+                    match renew_job_lease_once(
+                        &heartbeat_connection,
+                        &heartbeat_event_id,
+                        &heartbeat_owner,
+                    )
+                    .await
+                    {
                         Ok(true) => {}
                         Ok(false) => break,
                         Err(error) => {
@@ -550,34 +730,32 @@ where
     let _ = stop_heartbeat.send(());
     let _ = heartbeat.await;
 
+    let event_id = job.nostr_event_id.clone();
     match execution {
         PublishJobOutcome::Completed => {
-            let mut conn = connection.lock().unwrap();
-            mark_publish_job_completed_for_owner(&mut conn, &job.nostr_event_id, &lease_owner)?;
+            run_db(connection, move |conn| {
+                mark_publish_job_completed_for_owner(conn, &event_id, &lease_owner)
+            })
+            .await?;
             Ok(WorkerRunResult::Completed {
                 nostr_event_id: job.nostr_event_id,
             })
         }
         PublishJobOutcome::Ineligible(reason) => {
-            let mut conn = connection.lock().unwrap();
-            mark_publish_job_ineligible_for_owner(
-                &mut conn,
-                &job.nostr_event_id,
-                &lease_owner,
-                &reason,
-            )?;
+            run_db(connection, move |conn| {
+                mark_publish_job_ineligible_for_owner(conn, &event_id, &lease_owner, &reason)
+            })
+            .await?;
             Ok(WorkerRunResult::Completed {
                 nostr_event_id: job.nostr_event_id,
             })
         }
         PublishJobOutcome::Failed(error_message) => {
-            let mut conn = connection.lock().unwrap();
-            mark_publish_job_failed_for_owner(
-                &mut conn,
-                &job.nostr_event_id,
-                &lease_owner,
-                &error_message,
-            )?;
+            let db_error = error_message.clone();
+            run_db(connection, move |conn| {
+                mark_publish_job_failed_for_owner(conn, &event_id, &lease_owner, &db_error)
+            })
+            .await?;
             Ok(WorkerRunResult::Failed {
                 nostr_event_id: job.nostr_event_id,
                 error: error_message,
@@ -615,33 +793,14 @@ async fn publish_worker_loop<A, R, F, U, P>(
         PublishJobSource::Backfill => DEFAULT_BACKFILL_WORKER_INTERVAL_MILLIS,
     };
     let worker_name = format!("{}-worker-{}", lane.as_str(), std::process::id());
-    let mut ticker = tokio::time::interval(Duration::from_millis(interval_millis));
+    let mut ticker = delay_interval(Duration::from_millis(interval_millis));
 
     loop {
         ticker.tick().await;
-        match run_publish_worker_once(&connection, pipeline.as_ref(), lane, &worker_name).await {
-            Ok(WorkerRunResult::Idle) | Ok(WorkerRunResult::Completed { .. }) => {}
-            Ok(WorkerRunResult::Failed {
-                nostr_event_id,
-                error,
-            }) => {
-                tracing::warn!(
-                    lane = %lane,
-                    nostr_event_id = %nostr_event_id,
-                    error = %error,
-                    "publish worker job failed"
-                );
-                health.record_processing_failure(error);
-            }
-            Err(error) => {
-                tracing::warn!(
-                    lane = %lane,
-                    error = %error,
-                    "publish worker iteration failed"
-                );
-                health.record_runtime_failure(error.to_string());
-                tokio::time::sleep(health.next_retry_delay()).await;
-            }
+        let outcome =
+            run_publish_worker_once(&connection, pipeline.as_ref(), lane, &worker_name).await;
+        if let Some(delay) = handle_publish_worker_outcome(lane, &health, outcome) {
+            tokio::time::sleep(delay).await;
         }
     }
 }
@@ -654,7 +813,7 @@ pub async fn run_service_with_state(
     config: &BridgeConfig,
     health: RuntimeHealthState,
 ) -> Result<()> {
-    let connection = establish_connection(&config.database_url)?;
+    let connection = build_pool(&config.database_url)?;
     let account_store = DbAccountStore::new(connection.clone());
     let record_store = DbRecordStore::new(connection.clone());
     let blob_fetcher = HttpBlobFetcher::new(Duration::from_secs(60))?;
@@ -697,13 +856,10 @@ pub async fn run_service_with_state(
     let planner_health = health.clone();
     tokio::spawn(async move {
         let mut ticker =
-            tokio::time::interval(Duration::from_secs(DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS));
+            delay_interval(Duration::from_secs(DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS));
         loop {
             ticker.tick().await;
-            if let Err(error) = backfill_planner.run_once().await {
-                tracing::warn!(error = %error, "backfill planner run failed");
-                planner_health.record_runtime_failure(error.to_string());
-            }
+            handle_backfill_planner_outcome(&planner_health, backfill_planner.run_once().await);
         }
     });
     tokio::spawn(publish_worker_loop(
@@ -735,11 +891,10 @@ pub async fn run_service_with_state(
         "starting REST live-ingest poll loop"
     );
 
-    let mut ticker =
-        tokio::time::interval(Duration::from_secs(config.relay_poll_interval_secs.max(1)));
+    let mut ticker = delay_interval(Duration::from_secs(config.relay_poll_interval_secs.max(1)));
     loop {
         ticker.tick().await;
-        match run_rest_ingest_once(
+        let outcome = run_rest_ingest_once(
             &rest,
             &connection,
             &config.relay_source_name,
@@ -748,31 +903,13 @@ pub async fn run_service_with_state(
             REST_INGEST_LIMIT,
             REST_INGEST_MAX_PAGES,
         )
-        .await
-        {
-            Ok(outcome) => {
-                if outcome.cold_start_seeded {
-                    tracing::info!(
-                        source = %config.relay_source_name,
-                        "seeded REST ingest cursor (cold start); no history replayed"
-                    );
-                } else if outcome.processed > 0 {
-                    tracing::info!(
-                        processed = outcome.processed,
-                        "REST ingest enqueued new live events"
-                    );
-                }
-                health.record_success();
-            }
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    rest_url = %config.relay_rest_url,
-                    "REST ingest poll failed; will retry next tick"
-                );
-                health.record_runtime_failure(error.to_string());
-            }
-        }
+        .await;
+        handle_rest_ingest_outcome(
+            &config.relay_source_name,
+            &config.relay_rest_url,
+            &health,
+            outcome,
+        );
     }
 }
 
@@ -889,5 +1026,171 @@ mod tests {
             publish_job_outcome(Err(anyhow::anyhow!("outer failure"))),
             PublishJobOutcome::Failed("outer failure".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn delay_interval_uses_delay_missed_tick_behavior() {
+        let interval = delay_interval(Duration::from_millis(50));
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Delay
+        );
+    }
+
+    #[test]
+    fn handle_publish_worker_outcome_tracks_components_and_backoff() {
+        let health = RuntimeHealthState::new();
+
+        for _ in 0..3 {
+            let delay = handle_publish_worker_outcome(
+                PublishJobSource::Live,
+                &health,
+                Err(anyhow::anyhow!("db connection lost")),
+            );
+            assert!(delay.is_some());
+        }
+        assert!(!health.is_ready());
+
+        // Backfill worker succeeding must not mask a degraded live worker.
+        assert_eq!(
+            handle_publish_worker_outcome(
+                PublishJobSource::Backfill,
+                &health,
+                Ok(WorkerRunResult::Idle),
+            ),
+            None
+        );
+        assert!(!health.is_ready());
+
+        // Processing error on live worker proves the DB/worker loop recovered.
+        assert_eq!(
+            handle_publish_worker_outcome(
+                PublishJobSource::Live,
+                &health,
+                Ok(WorkerRunResult::Failed {
+                    nostr_event_id: "evt-1".to_string(),
+                    error: "bad media".to_string(),
+                }),
+            ),
+            None
+        );
+        assert!(health.is_ready());
+
+        assert_eq!(
+            handle_publish_worker_outcome(
+                PublishJobSource::Live,
+                &health,
+                Ok(WorkerRunResult::Completed {
+                    nostr_event_id: "evt-2".to_string(),
+                }),
+            ),
+            None
+        );
+        assert!(health.is_ready());
+    }
+
+    #[test]
+    fn handle_backfill_planner_outcome_records_component_health() {
+        let health = RuntimeHealthState::new();
+        for _ in 0..3 {
+            handle_backfill_planner_outcome(&health, Err(anyhow::anyhow!("db down")));
+        }
+        assert!(!health.is_ready());
+
+        handle_backfill_planner_outcome(&health, Ok(()));
+        assert!(health.is_ready());
+    }
+
+    #[test]
+    fn handle_rest_ingest_outcome_records_all_variants() {
+        let health = RuntimeHealthState::new();
+        for _ in 0..3 {
+            handle_rest_ingest_outcome(
+                "divine-sky-bridge",
+                "https://relay.example/api",
+                &health,
+                Err(anyhow::anyhow!("upstream 503")),
+            );
+        }
+        assert!(!health.is_ready());
+
+        handle_rest_ingest_outcome(
+            "divine-sky-bridge",
+            "https://relay.example/api",
+            &health,
+            Ok(RestIngestOutcome {
+                processed: 0,
+                cold_start_seeded: true,
+            }),
+        );
+        assert!(health.is_ready());
+
+        handle_rest_ingest_outcome(
+            "divine-sky-bridge",
+            "https://relay.example/api",
+            &health,
+            Ok(RestIngestOutcome {
+                processed: 2,
+                cold_start_seeded: false,
+            }),
+        );
+        assert!(health.is_ready());
+    }
+
+    #[tokio::test]
+    async fn publish_worker_loop_backs_off_on_database_pool_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let manager = diesel::r2d2::ConnectionManager::<diesel::PgConnection>::new(format!(
+            "postgres://127.0.0.1:{}/divine_bridge",
+            addr.port()
+        ));
+        let pool = diesel::r2d2::Pool::builder()
+            .max_size(1)
+            .min_idle(Some(0))
+            .connection_timeout(Duration::from_millis(50))
+            .build_unchecked(manager);
+        let pipeline = Arc::new(BridgePipeline::new(
+            DbAccountStore::new(pool.clone()),
+            DbRecordStore::new(pool.clone()),
+            HttpBlobFetcher::new(Duration::from_secs(1)).unwrap(),
+            PdsClient::new("http://127.0.0.1:1", "test-token"),
+            PdsClient::new("http://127.0.0.1:1", "test-token"),
+        ));
+        let health = RuntimeHealthState::new();
+        assert_eq!(
+            health.component_consecutive_failures(RuntimeComponent::LiveWorker),
+            0
+        );
+
+        let handle = tokio::spawn(publish_worker_loop(
+            PublishJobSource::Live,
+            pool,
+            pipeline,
+            health.clone(),
+        ));
+
+        // Wait deterministically for the first failed DB checkout to be recorded.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while health.component_consecutive_failures(RuntimeComponent::LiveWorker) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "publish_worker_loop should record a DB failure"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Backoff (2s) must prevent an immediate second failure burst within 150ms.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            health.component_consecutive_failures(RuntimeComponent::LiveWorker),
+            1,
+            "2s retry backoff should keep the loop from tight-looping"
+        );
+
+        handle.abort();
+        let _ = handle.await;
     }
 }

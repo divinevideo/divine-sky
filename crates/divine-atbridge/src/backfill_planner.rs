@@ -1,19 +1,20 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use diesel::PgConnection;
 use divine_bridge_db::models::{AccountLinkLifecycleRow, NewPublishJob};
 use divine_bridge_db::{
     cancel_publish_job, enqueue_publish_job, list_accounts_requiring_backfill,
     mark_account_backfill_completed, mark_account_backfill_failed, mark_account_backfill_started,
+    DbPool,
 };
 use divine_bridge_types::{PublishJobSource, PublishState};
 
 use crate::config::DEFAULT_BACKFILL_BATCH_SIZE;
 use crate::nostr_consumer::{author_history_filter, collect_history_until_eose, RelayConnection};
 use crate::pipeline::{BlobFetcher, BlobUploader, BridgePipeline, PdsPublisher, QueueDecision};
+use crate::runtime::run_db;
 
 #[async_trait]
 pub trait BackfillRelayConnector: Send + Sync {
@@ -24,7 +25,7 @@ pub trait BackfillRelayConnector: Send + Sync {
 
 pub struct BackfillPlanner<A, R, F, U, P, C> {
     relay_url: String,
-    connection: Arc<Mutex<PgConnection>>,
+    connection: DbPool,
     pipeline: Arc<BridgePipeline<A, R, F, U, P>>,
     relay_connector: C,
     batch_size: i64,
@@ -41,7 +42,7 @@ where
 {
     pub fn new(
         relay_url: String,
-        connection: Arc<Mutex<PgConnection>>,
+        connection: DbPool,
         pipeline: Arc<BridgePipeline<A, R, F, U, P>>,
         relay_connector: C,
         batch_size: i64,
@@ -57,7 +58,7 @@ where
 
     pub fn with_default_batch_size(
         relay_url: String,
-        connection: Arc<Mutex<PgConnection>>,
+        connection: DbPool,
         pipeline: Arc<BridgePipeline<A, R, F, U, P>>,
         relay_connector: C,
     ) -> Self {
@@ -71,22 +72,23 @@ where
     }
 
     pub async fn run_once(&self) -> Result<()> {
-        let accounts = {
-            let mut connection = self.connection.lock().unwrap();
-            list_accounts_requiring_backfill(&mut connection, self.batch_size)?
-        };
+        let batch_size = self.batch_size;
+        let accounts = run_db(&self.connection, move |conn| {
+            list_accounts_requiring_backfill(conn, batch_size)
+        })
+        .await?;
 
         for account in accounts {
             let relay = self.relay_connector.connect(&self.relay_url).await;
             let mut relay = match relay {
                 Ok(relay) => relay,
                 Err(error) => {
-                    let mut connection = self.connection.lock().unwrap();
-                    mark_account_backfill_failed(
-                        &mut connection,
-                        &account.nostr_pubkey,
-                        &error.to_string(),
-                    )?;
+                    let pubkey = account.nostr_pubkey.clone();
+                    let err_msg = error.to_string();
+                    run_db(&self.connection, move |conn| {
+                        mark_account_backfill_failed(conn, &pubkey, &err_msg)
+                    })
+                    .await?;
                     continue;
                 }
             };
@@ -94,12 +96,12 @@ where
             let result = self.replay_account_history(&mut relay, &account).await;
             let _ = relay.close().await;
             if let Err(error) = result {
-                let mut connection = self.connection.lock().unwrap();
-                mark_account_backfill_failed(
-                    &mut connection,
-                    &account.nostr_pubkey,
-                    &error.to_string(),
-                )?;
+                let pubkey = account.nostr_pubkey.clone();
+                let err_msg = error.to_string();
+                run_db(&self.connection, move |conn| {
+                    mark_account_backfill_failed(conn, &pubkey, &err_msg)
+                })
+                .await?;
             }
         }
 
@@ -114,10 +116,11 @@ where
     where
         RC: RelayConnection,
     {
-        {
-            let mut connection = self.connection.lock().unwrap();
-            mark_account_backfill_started(&mut connection, &account.nostr_pubkey)?;
-        }
+        let pubkey = account.nostr_pubkey.clone();
+        run_db(&self.connection, move |conn| {
+            mark_account_backfill_started(conn, &pubkey)
+        })
+        .await?;
 
         let subscription_id = "sub-1".to_string();
         let mut history = collect_history_until_eose(
@@ -137,25 +140,28 @@ where
         for event in history {
             match self.pipeline.prepare_publish_job(&event).await? {
                 QueueDecision::Enqueue(job) => {
-                    let queued = new_backfill_job(&job)?;
-                    let mut connection = self.connection.lock().unwrap();
-                    enqueue_publish_job(&mut connection, &queued)?;
+                    run_db(&self.connection, move |conn| {
+                        let queued = new_backfill_job(&job)?;
+                        enqueue_publish_job(conn, &queued)
+                    })
+                    .await?;
                 }
                 QueueDecision::Cancel { tombstone_job, .. } => {
-                    let tombstone = new_backfill_job(&tombstone_job)?;
-                    let mut connection = self.connection.lock().unwrap();
-                    cancel_publish_job(
-                        &mut connection,
-                        &tombstone,
-                        Some("historical delete replay"),
-                    )?;
+                    run_db(&self.connection, move |conn| {
+                        let tombstone = new_backfill_job(&tombstone_job)?;
+                        cancel_publish_job(conn, &tombstone, Some("historical delete replay"))
+                    })
+                    .await?;
                 }
                 QueueDecision::Skip { .. } => {}
             }
         }
 
-        let mut connection = self.connection.lock().unwrap();
-        mark_account_backfill_completed(&mut connection, &account.nostr_pubkey)?;
+        let pubkey = account.nostr_pubkey.clone();
+        run_db(&self.connection, move |conn| {
+            mark_account_backfill_completed(conn, &pubkey)
+        })
+        .await?;
         Ok(())
     }
 }
