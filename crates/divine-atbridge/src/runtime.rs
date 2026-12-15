@@ -1105,102 +1105,120 @@ mod tests {
 
     #[test]
     fn handle_publish_worker_outcome_tracks_components_and_backoff() {
-        let health = RuntimeHealthState::new();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let health = RuntimeHealthState::new();
 
-        for _ in 0..3 {
-            let delay = handle_publish_worker_outcome(
-                PublishJobSource::Live,
-                &health,
-                Err(anyhow::anyhow!("db connection lost")),
+            for _ in 0..3 {
+                let delay = handle_publish_worker_outcome(
+                    PublishJobSource::Live,
+                    &health,
+                    Err(anyhow::anyhow!("db connection lost")),
+                );
+                assert!(delay.is_some());
+            }
+            assert!(!health.is_ready());
+
+            // Backfill worker succeeding must not mask a degraded live worker.
+            assert_eq!(
+                handle_publish_worker_outcome(
+                    PublishJobSource::Backfill,
+                    &health,
+                    Ok(WorkerRunResult::Idle),
+                ),
+                None
             );
-            assert!(delay.is_some());
-        }
-        assert!(!health.is_ready());
+            assert!(!health.is_ready());
 
-        // Backfill worker succeeding must not mask a degraded live worker.
-        assert_eq!(
-            handle_publish_worker_outcome(
-                PublishJobSource::Backfill,
-                &health,
-                Ok(WorkerRunResult::Idle),
-            ),
-            None
-        );
-        assert!(!health.is_ready());
+            // Processing error on live worker proves the DB/worker loop recovered.
+            assert_eq!(
+                handle_publish_worker_outcome(
+                    PublishJobSource::Live,
+                    &health,
+                    Ok(WorkerRunResult::Failed {
+                        nostr_event_id: "evt-1".to_string(),
+                        error: "bad media".to_string(),
+                    }),
+                ),
+                None
+            );
+            assert!(health.is_ready());
 
-        // Processing error on live worker proves the DB/worker loop recovered.
-        assert_eq!(
-            handle_publish_worker_outcome(
-                PublishJobSource::Live,
-                &health,
-                Ok(WorkerRunResult::Failed {
-                    nostr_event_id: "evt-1".to_string(),
-                    error: "bad media".to_string(),
-                }),
-            ),
-            None
-        );
-        assert!(health.is_ready());
-
-        assert_eq!(
-            handle_publish_worker_outcome(
-                PublishJobSource::Live,
-                &health,
-                Ok(WorkerRunResult::Completed {
-                    nostr_event_id: "evt-2".to_string(),
-                }),
-            ),
-            None
-        );
-        assert!(health.is_ready());
+            assert_eq!(
+                handle_publish_worker_outcome(
+                    PublishJobSource::Live,
+                    &health,
+                    Ok(WorkerRunResult::Completed {
+                        nostr_event_id: "evt-2".to_string(),
+                    }),
+                ),
+                None
+            );
+            assert!(health.is_ready());
+        });
     }
 
     #[test]
     fn handle_backfill_planner_outcome_records_component_health() {
-        let health = RuntimeHealthState::new();
-        for _ in 0..3 {
-            handle_backfill_planner_outcome(&health, Err(anyhow::anyhow!("db down")));
-        }
-        assert!(!health.is_ready());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let health = RuntimeHealthState::new();
+            for _ in 0..3 {
+                handle_backfill_planner_outcome(&health, Err(anyhow::anyhow!("db down")));
+            }
+            assert!(!health.is_ready());
 
-        handle_backfill_planner_outcome(&health, Ok(()));
-        assert!(health.is_ready());
+            handle_backfill_planner_outcome(&health, Ok(()));
+            assert!(health.is_ready());
+        });
     }
 
     #[test]
     fn handle_rest_ingest_outcome_records_all_variants() {
-        let health = RuntimeHealthState::new();
-        for _ in 0..3 {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let health = RuntimeHealthState::new();
+            for _ in 0..3 {
+                handle_rest_ingest_outcome(
+                    "divine-sky-bridge",
+                    "https://relay.example/api",
+                    &health,
+                    Err(anyhow::anyhow!("upstream 503")),
+                );
+            }
+            assert!(!health.is_ready());
+
             handle_rest_ingest_outcome(
                 "divine-sky-bridge",
                 "https://relay.example/api",
                 &health,
-                Err(anyhow::anyhow!("upstream 503")),
+                Ok(RestIngestOutcome {
+                    processed: 0,
+                    cold_start_seeded: true,
+                }),
             );
-        }
-        assert!(!health.is_ready());
+            assert!(health.is_ready());
 
-        handle_rest_ingest_outcome(
-            "divine-sky-bridge",
-            "https://relay.example/api",
-            &health,
-            Ok(RestIngestOutcome {
-                processed: 0,
-                cold_start_seeded: true,
-            }),
-        );
-        assert!(health.is_ready());
-
-        handle_rest_ingest_outcome(
-            "divine-sky-bridge",
-            "https://relay.example/api",
-            &health,
-            Ok(RestIngestOutcome {
-                processed: 2,
-                cold_start_seeded: false,
-            }),
-        );
-        assert!(health.is_ready());
+            handle_rest_ingest_outcome(
+                "divine-sky-bridge",
+                "https://relay.example/api",
+                &health,
+                Ok(RestIngestOutcome {
+                    processed: 2,
+                    cold_start_seeded: false,
+                }),
+            );
+            assert!(health.is_ready());
+        });
     }
 
     #[tokio::test]
@@ -1262,12 +1280,18 @@ mod tests {
 
     #[test]
     fn handle_lease_renewal_outcome_distinguishes_active_lost_and_error() {
-        assert!(handle_lease_renewal_outcome("evt-1", Ok(true)));
-        assert!(!handle_lease_renewal_outcome("evt-1", Ok(false)));
-        assert!(handle_lease_renewal_outcome(
-            "evt-1",
-            Err(anyhow::anyhow!("transient db blip")),
-        ));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(handle_lease_renewal_outcome("evt-1", Ok(true)));
+            assert!(!handle_lease_renewal_outcome("evt-1", Ok(false)));
+            assert!(handle_lease_renewal_outcome(
+                "evt-1",
+                Err(anyhow::anyhow!("transient db blip")),
+            ));
+        });
     }
 
     #[tokio::test]
@@ -1286,9 +1310,7 @@ mod tests {
         tasks.spawn(async {
             tokio::time::sleep(Duration::from_millis(10)).await;
         });
-        tasks.spawn(async {
-            std::future::pending::<()>().await;
-        });
+        tasks.spawn(std::future::pending());
 
         let err = run_supervised_loop(
             tasks,

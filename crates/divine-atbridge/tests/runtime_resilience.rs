@@ -1199,13 +1199,25 @@ async fn pooled_runtime_recovers_after_postgres_backend_termination() {
     assert!(!ingested.cold_start_seeded);
     assert_eq!(ingested.processed, 1);
 
+    // Enqueue an unlinked author's event to cover QueueDecision::Skip while advancing the cursor.
+    let unlinked_keypair = Keypair::new(&secp, &mut OsRng);
+    let skipped_event = make_video_event(
+        &unlinked_keypair,
+        1_700_200_020,
+        "https://blossom.example/skipped.mp4",
+        &"d".repeat(64),
+    );
+    enqueue_live_event(&pool, "reconnect-source", &pipeline, &skipped_event)
+        .await
+        .expect("skipped event should still advance cursor");
+
     let mut conn = pool
         .get()
         .expect("final verification checkout should succeed");
     let offset = get_ingest_offset(&mut conn, "reconnect-source")
         .expect("offset lookup should succeed")
         .expect("offset should exist");
-    assert_eq!(offset.last_event_id, event.id);
+    assert_eq!(offset.last_event_id, skipped_event.id);
 }
 
 struct SlowPublisher {
@@ -1289,6 +1301,45 @@ async fn run_publish_worker_renews_lease_on_heartbeat_tick() {
         result,
         WorkerRunResult::Completed { ref nostr_event_id } if nostr_event_id == &event.id
     ));
+
+    // Also verify the heartbeat loop stops cleanly when another worker takes the lease.
+    let stolen_event = make_profile_event(&keypair, 1_700_200_101, "Lost Lease User");
+    enqueue_live_event(&connection, "heartbeat-source", &pipeline, &stolen_event)
+        .await
+        .expect("second profile event should enqueue");
+    let stealer_pool = connection.clone();
+    let stolen_id = stolen_event.id.clone();
+    let stealer = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let stolen = {
+                let mut conn = stealer_pool.get().unwrap();
+                diesel::sql_query(
+                    "UPDATE publish_jobs SET lease_owner = 'other-worker'
+                     WHERE nostr_event_id = $1 AND state = 'in_progress' AND lease_owner <> 'other-worker'",
+                )
+                .bind::<diesel::sql_types::Text, _>(&stolen_id)
+                .execute(&mut conn)
+                .unwrap()
+            };
+            if stolen > 0 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let lost_err = run_publish_worker_once_with_heartbeat(
+        &connection,
+        &pipeline,
+        divine_bridge_types::PublishJobSource::Live,
+        "heartbeat-worker-lost",
+        Duration::from_millis(15),
+    )
+    .await
+    .expect_err("losing lease mid-publish should reject completion write");
+    let _ = stealer.await;
+    assert!(lost_err.to_string().contains("lease lost"));
 }
 
 #[tokio::test]
@@ -1383,6 +1434,41 @@ async fn run_service_with_state_wires_pooled_loops_and_stays_ready() {
         .expect("service task should join cleanly")
         .expect("service shutdown should return Ok");
     mock.assert_async().await;
+
+    // Also exercise the top-level run_service_with_state entry point against the live DB
+    // and wait for clean JoinSet/pool teardown before releasing test_db_lock().
+    let top_config = BridgeConfig {
+        relay_url: "wss://relay.example.com".to_string(),
+        relay_rest_url: server.url(),
+        relay_poll_interval_secs: 1,
+        pds_url: "http://127.0.0.1:1".to_string(),
+        pds_auth_token: "test-token".to_string(),
+        blossom_url: "http://127.0.0.1:1".to_string(),
+        database_url,
+        s3_endpoint: "http://127.0.0.1:1".to_string(),
+        s3_bucket: "test-bucket".to_string(),
+        relay_source_name: "service-top-entry-source".to_string(),
+        health_bind_addr: "127.0.0.1:0".to_string(),
+        plc_directory_url: "http://127.0.0.1:1".to_string(),
+        handle_domain: "divine.video".to_string(),
+        plc_recovery_rotation_did_keys: Vec::new(),
+        account_email_domain: "divine.video".to_string(),
+        provisioning_bearer_token: "test-token".to_string(),
+        video_service_url: "http://127.0.0.1:1".to_string(),
+        video_service_enabled: false,
+        video_service_poll_timeout_secs: 5,
+        video_service_poll_interval_ms: 100,
+        watchdog_enabled: false,
+        watchdog_interval_secs: 30,
+    };
+    let top_health = RuntimeHealthState::new();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(100),
+        run_service_with_state(&top_config, top_health.clone()),
+    )
+    .await;
+    assert!(top_health.is_ready());
+    tokio::time::sleep(Duration::from_millis(250)).await;
 }
 
 #[tokio::test]
