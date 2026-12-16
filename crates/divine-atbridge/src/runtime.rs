@@ -678,9 +678,6 @@ where
     let base_limit = limit.clamp(1, MAX_RELAY_REST_LIMIT);
 
     for &kind in kinds {
-        if was_draining && !next_continuation.pending_before.contains_key(&kind) {
-            continue;
-        }
         let (mut before, mut current_limit) = next_continuation
             .pending_before
             .get(&kind)
@@ -767,8 +764,9 @@ where
         }
 
         if let Some(next_gap) = gap_state {
+            let kind_was_draining = continuation.pending_before.contains_key(&kind);
             next_continuation.pending_before.insert(kind, next_gap);
-            if !was_draining {
+            if !kind_was_draining {
                 let candidate = kind_newest.expect("non-empty page records newest event");
                 next_continuation.record_cursor_ceiling(candidate);
             }

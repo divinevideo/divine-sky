@@ -2210,6 +2210,8 @@ async fn rest_ingest_continuation_drains_paginated_gap_without_skipping_events()
     }
 
     // Poll 2 (healthy recovery): drains [104, 103] -> [103, 102], saves before=103.
+    // Kind 34235 is also swept from before=None while 34236 drains so non-gap
+    // kinds never miss events arriving at <= safe_cursor_ceiling.
     let _p2_104 = server
         .mock("GET", "/videos/events")
         .match_query(mockito::Matcher::Exact(
@@ -2233,6 +2235,20 @@ async fn rest_ingest_continuation_drains_paginated_gap_without_skipping_events()
         .with_header("content-type", "application/json")
         .with_body(
             json!({ "videos": [{ "event": ev_103 }, { "event": ev_102 }], "next_cursor": 102, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p2_34235_sweep = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_108 }], "next_cursor": null, "has_more": false })
                 .to_string(),
         )
         .expect(1)
@@ -2268,6 +2284,20 @@ async fn rest_ingest_continuation_drains_paginated_gap_without_skipping_events()
         .expect(1)
         .create_async()
         .await;
+    let _p3_34235_sweep = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_108 }], "next_cursor": null, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
 
     let r2 = run_rest_ingest_once_with_continuation(
         &rest,
@@ -2281,7 +2311,7 @@ async fn rest_ingest_continuation_drains_paginated_gap_without_skipping_events()
     )
     .await
     .expect("poll 2 recovery");
-    assert_eq!(r2.processed, 3);
+    assert_eq!(r2.processed, 4);
     assert!(continuation.has_pending_gap());
 
     let r3 = run_rest_ingest_once_with_continuation(
@@ -2296,7 +2326,7 @@ async fn rest_ingest_continuation_drains_paginated_gap_without_skipping_events()
     )
     .await
     .expect("poll 3 close");
-    assert_eq!(r3.processed, 2);
+    assert_eq!(r3.processed, 3);
     assert!(!continuation.has_pending_gap());
 
     {
@@ -2418,6 +2448,108 @@ async fn rest_ingest_continuation_drains_paginated_gap_without_skipping_events()
         110,
         "dual-kind gap should advance cursor to minimum safe ceiling (110, not 112)"
     );
+    drop(conn);
+
+    // Regression: when kind 34236 closes quietly on Poll 1 while kind 34235
+    // hits page_budget at ceiling 120, a kind 34236 event arriving at 118
+    // before Poll 2 closes kind 34235 must be caught and enqueued BEFORE
+    // ingest_offsets advances to 120.
+    let ev_120_34235 = make_kind_event(34235, 120, 'e');
+    let ev_119_34235 = make_kind_event(34235, 119, 'f');
+    let ev_118_34236 = make_kind_event(34236, 118, '9');
+    let _quiet_34236_p1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(json!({ "videos": [], "next_cursor": null, "has_more": false }).to_string())
+        .expect(1)
+        .create_async()
+        .await;
+    let _gap_34235_p1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_120_34235 }, { "event": ev_119_34235 }], "next_cursor": 119, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _arrived_34236_p2 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_118_34236 }], "next_cursor": null, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _close_34235_p2 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2&before=120".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_119_34235 }, { "event": ev_110 }], "next_cursor": 110, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let q1 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        2,
+        1,
+        &mut continuation,
+    )
+    .await
+    .expect("quiet-34236 + gap-34235 poll 1");
+    assert_eq!(q1.processed, 2);
+    assert!(continuation.has_pending_gap());
+
+    let q2 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        2,
+        1,
+        &mut continuation,
+    )
+    .await
+    .expect("quiet-34236 + gap-34235 poll 2");
+    assert_eq!(q2.processed, 2);
+    assert!(!continuation.has_pending_gap());
+
+    let mut conn = pool.get().expect("db checkout");
+    assert!(
+        get_publish_job(&mut conn, &ev_118_34236.id)
+            .unwrap()
+            .is_some(),
+        "kind 34236 event arriving while kind 34235 drains must be enqueued before cursor advances to 120"
+    );
+    let offset = get_ingest_offset(&mut conn, "gap-source").unwrap().unwrap();
+    assert_eq!(offset.last_created_at.timestamp(), 120);
 }
 
 #[tokio::test]
