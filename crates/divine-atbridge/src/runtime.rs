@@ -541,13 +541,13 @@ where
 /// Cross-poll backward-pagination continuation state for REST live ingest.
 ///
 /// When a poll hits `max_pages` before reaching the persisted `ingest_offsets`
-/// cursor, the unclosed `before` boundary per kind is saved here and the shared
-/// cursor is held behind the gap until subsequent polls drain back to the prior
-/// cursor (preventing silent skips when `RELAY_REST_LIMIT` is lowered or after
-/// an upstream outage burst).
+/// cursor, the unclosed `(before, limit)` boundary per kind is saved here and
+/// the shared cursor is held behind the gap until subsequent polls drain back
+/// to the prior cursor (preventing silent skips when `RELAY_REST_LIMIT` is
+/// lowered or after an upstream outage burst).
 #[derive(Clone, Default)]
 pub struct RestIngestContinuation {
-    pending_before: std::collections::BTreeMap<u64, i64>,
+    pending_before: std::collections::BTreeMap<u64, (i64, u32)>,
     safe_cursor_ceiling: Option<(i64, String)>,
 }
 
@@ -639,6 +639,12 @@ where
 
 /// Run one REST live-ingest poll while preserving backward-pagination
 /// continuation state across polls when a kind exceeds `max_pages`.
+///
+/// Because Funnelcake's `before` parameter is an exclusive unix-second bound,
+/// pagination overlaps page boundaries at `oldest_ts + 1` (with ID dedup) and
+/// escalates `limit` up to [`MAX_RELAY_REST_LIMIT`] when a page spans a single
+/// second, failing closed on stalled, inconsistent, or unresolvable same-second
+/// pages so `ingest_offsets` never advances past unfetched events.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_rest_ingest_once_with_continuation<A, R, F, U, P>(
     rest: &crate::funnelcake_rest::FunnelcakeRestClient,
@@ -669,23 +675,38 @@ where
     let mut fetched: Vec<NostrEvent> = Vec::new();
     let mut newest: Option<(i64, String)> = None;
     let page_budget = max_pages.max(1);
+    let base_limit = limit.clamp(1, MAX_RELAY_REST_LIMIT);
 
     for &kind in kinds {
         if was_draining && !next_continuation.pending_before.contains_key(&kind) {
             continue;
         }
-        let mut before = next_continuation.pending_before.get(&kind).copied();
+        let (mut before, mut current_limit) = next_continuation
+            .pending_before
+            .get(&kind)
+            .copied()
+            .map(|(b, l)| (Some(b), l.clamp(base_limit, MAX_RELAY_REST_LIMIT)))
+            .unwrap_or((None, base_limit));
         let mut kind_newest: Option<(i64, String)> = None;
-        let mut gap_before: Option<i64> = None;
+        let mut gap_state: Option<(i64, u32)> = None;
 
         for page_idx in 0..page_budget {
-            let page = rest.fetch_video_events(kind, before, limit).await?;
+            let page = rest.fetch_video_events(kind, before, current_limit).await?;
             if page.events.is_empty() {
+                if !cold_start && page.has_more {
+                    anyhow::bail!(
+                        "funnelcake returned empty page with has_more=true for kind {kind}"
+                    );
+                }
                 break;
             }
 
             let mut reached_cursor = false;
+            let mut page_oldest = i64::MAX;
+            let mut page_newest = i64::MIN;
             for ev in &page.events {
+                page_oldest = page_oldest.min(ev.created_at);
+                page_newest = page_newest.max(ev.created_at);
                 if newest
                     .as_ref()
                     .map(|(c, _)| ev.created_at > *c)
@@ -709,20 +730,44 @@ where
             fetched.extend(page.events.iter().cloned());
 
             // Cold start only needs the newest event to seed; one page per kind.
-            let has_next =
-                page.has_more && page.next_cursor.is_some() && page.next_cursor != before;
-            if cold_start || reached_cursor || !has_next {
+            if cold_start || reached_cursor || !page.has_more {
                 break;
             }
-            if page_idx + 1 == page_budget {
-                gap_before = page.next_cursor;
+
+            let Some(raw_next) = page.next_cursor else {
+                anyhow::bail!(
+                    "funnelcake returned has_more=true without next_cursor for kind {kind}"
+                );
+            };
+            if raw_next > page_oldest || before.is_some_and(|b| raw_next >= b) {
+                anyhow::bail!(
+                    "funnelcake returned non-decreasing next_cursor {raw_next} for kind {kind}"
+                );
+            }
+
+            let overlap_before = page_oldest.saturating_add(1);
+            let same_second_boundary =
+                page_oldest == page_newest || before.is_some_and(|b| overlap_before >= b);
+            let (next_before, next_limit) = if same_second_boundary {
+                if current_limit < MAX_RELAY_REST_LIMIT {
+                    (overlap_before, MAX_RELAY_REST_LIMIT)
+                } else {
+                    anyhow::bail!("funnelcake pagination stalled on same-second boundary {page_oldest} for kind {kind}");
+                }
             } else {
-                before = page.next_cursor;
+                (overlap_before, base_limit)
+            };
+
+            if page_idx + 1 == page_budget {
+                gap_state = Some((next_before, next_limit));
+            } else {
+                before = Some(next_before);
+                current_limit = next_limit;
             }
         }
 
-        if let Some(next_before) = gap_before {
-            next_continuation.pending_before.insert(kind, next_before);
+        if let Some(next_gap) = gap_state {
+            next_continuation.pending_before.insert(kind, next_gap);
             if !was_draining {
                 let candidate = kind_newest.expect("non-empty page records newest event");
                 next_continuation.record_cursor_ceiling(candidate);
@@ -758,8 +803,15 @@ where
             persist_relay_cursor(connection, relay_source_name, &id, created_at).await?;
         }
     } else {
-        for ev in &new_events {
-            enqueue_live_event(connection, relay_source_name, pipeline, ev).await?;
+        for (idx, ev) in new_events.iter().enumerate() {
+            enqueue_live_event_without_cursor(connection, pipeline, ev).await?;
+            let is_last_in_second = new_events
+                .get(idx + 1)
+                .map(|next| next.created_at != ev.created_at)
+                .unwrap_or(true);
+            if is_last_in_second {
+                persist_relay_cursor(connection, relay_source_name, &ev.id, ev.created_at).await?;
+            }
         }
     }
     *continuation = next_continuation;
