@@ -541,13 +541,20 @@ where
 /// Cross-poll backward-pagination continuation state for REST live ingest.
 ///
 /// When a poll hits `max_pages` before reaching the persisted `ingest_offsets`
-/// cursor, the unclosed `(before, limit)` boundary per kind is saved here and
-/// the shared cursor is held behind the gap until subsequent polls drain back
-/// to the prior cursor (preventing silent skips when `RELAY_REST_LIMIT` is
-/// lowered or after an upstream outage burst).
+/// cursor, the unclosed `(before, limit, gap_top)` boundary per kind is saved
+/// here and the shared cursor is held behind the gap until subsequent polls
+/// drain back to the prior cursor (preventing silent skips when
+/// `RELAY_REST_LIMIT` is lowered or after an upstream outage burst).
+///
+/// While a drain cycle is active, `covered_through` records each kind's
+/// already-closed watermark (`top_ts - 1`, tie-safe) so kinds that have
+/// already closed down to `ingest_offsets` stop at their covered range instead
+/// of re-scanning to the unadvanced shared cursor and livelocking staggered
+/// gaps across kinds.
 #[derive(Clone, Default)]
 pub struct RestIngestContinuation {
-    pending_before: std::collections::BTreeMap<u64, (i64, u32)>,
+    pending_before: std::collections::BTreeMap<u64, (i64, u32, i64)>,
+    covered_through: std::collections::BTreeMap<u64, i64>,
     safe_cursor_ceiling: Option<(i64, String)>,
 }
 
@@ -565,6 +572,13 @@ impl RestIngestContinuation {
         if replace {
             self.safe_cursor_ceiling = Some(candidate);
         }
+    }
+
+    fn record_covered_through(&mut self, kind: u64, covered_ts: i64) {
+        self.covered_through
+            .entry(kind)
+            .and_modify(|cur| *cur = (*cur).max(covered_ts))
+            .or_insert(covered_ts);
     }
 }
 
@@ -678,19 +692,32 @@ where
     let base_limit = limit.clamp(1, MAX_RELAY_REST_LIMIT);
 
     for &kind in kinds {
-        let (mut before, mut current_limit) = next_continuation
+        let (mut before, mut current_limit, prior_top) = next_continuation
             .pending_before
             .get(&kind)
             .copied()
-            .map(|(b, l)| (Some(b), l.clamp(base_limit, MAX_RELAY_REST_LIMIT)))
-            .unwrap_or((None, base_limit));
+            .map(|(b, l, top)| {
+                (
+                    Some(b),
+                    l.clamp(base_limit, MAX_RELAY_REST_LIMIT),
+                    Some(top),
+                )
+            })
+            .unwrap_or((None, base_limit, None));
+        let effective_cursor = match (
+            cursor,
+            next_continuation.covered_through.get(&kind).copied(),
+        ) {
+            (Some(c), Some(covered)) => Some(c.max(covered)),
+            (c, _) => c,
+        };
         let mut kind_newest: Option<(i64, String)> = None;
         let mut gap_state: Option<(i64, u32)> = None;
 
         for page_idx in 0..page_budget {
             let page = rest.fetch_video_events(kind, before, current_limit).await?;
             if page.events.is_empty() {
-                if !cold_start && page.has_more {
+                if page.has_more {
                     anyhow::bail!(
                         "funnelcake returned empty page with has_more=true for kind {kind}"
                     );
@@ -718,7 +745,7 @@ where
                 {
                     kind_newest = Some((ev.created_at, ev.id.clone()));
                 }
-                if let Some(c) = cursor {
+                if let Some(c) = effective_cursor {
                     if ev.created_at <= c {
                         reached_cursor = true;
                     }
@@ -763,15 +790,27 @@ where
             }
         }
 
-        if let Some(next_gap) = gap_state {
-            let kind_was_draining = continuation.pending_before.contains_key(&kind);
-            next_continuation.pending_before.insert(kind, next_gap);
-            if !kind_was_draining {
+        if let Some((next_before, next_limit)) = gap_state {
+            let gap_top = prior_top.unwrap_or_else(|| {
+                kind_newest
+                    .as_ref()
+                    .expect("non-empty page records newest event")
+                    .0
+            });
+            next_continuation
+                .pending_before
+                .insert(kind, (next_before, next_limit, gap_top));
+            if prior_top.is_none() {
                 let candidate = kind_newest.expect("non-empty page records newest event");
                 next_continuation.record_cursor_ceiling(candidate);
             }
         } else {
             next_continuation.pending_before.remove(&kind);
+            if !cold_start {
+                if let Some(closed_top) = prior_top.or(kind_newest.map(|(ts, _)| ts)) {
+                    next_continuation.record_covered_through(kind, closed_top.saturating_sub(1));
+                }
+            }
         }
     }
 
@@ -799,8 +838,10 @@ where
                 .take()
                 .expect("draining continuation tracks cursor ceiling");
             persist_relay_cursor(connection, relay_source_name, &id, created_at).await?;
+            next_continuation.covered_through.clear();
         }
     } else {
+        next_continuation.covered_through.clear();
         for (idx, ev) in new_events.iter().enumerate() {
             enqueue_live_event_without_cursor(connection, pipeline, ev).await?;
             let is_last_in_second = new_events

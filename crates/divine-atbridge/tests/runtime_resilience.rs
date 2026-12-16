@@ -2744,3 +2744,580 @@ async fn rest_ingest_handles_same_second_ties_and_fails_closed_at_max_limit() {
         );
     }
 }
+
+#[tokio::test]
+async fn rest_ingest_staggered_per_kind_gaps_terminate_without_livelock() {
+    let _guard = test_db_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    let pool = divine_bridge_db::build_pool(&database_url).expect("test pool");
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let pubkey = hex::encode(keypair.x_only_public_key().0.serialize());
+    {
+        let mut conn = pool.get().expect("db checkout");
+        insert_ready_account(
+            &mut conn,
+            &pubkey,
+            "did:plc:staggered",
+            "staggered.divine.video",
+        );
+    }
+
+    let make_event = |kind: u64, created_at: i64, tag_byte: char| {
+        make_signed_event_with_keypair(
+            &keypair,
+            kind,
+            created_at,
+            &format!("stagger-{kind}-{created_at}-{tag_byte}"),
+            vec![
+                vec![
+                    "d".into(),
+                    format!("stagger-{kind}-{created_at}-{tag_byte}"),
+                ],
+                vec!["title".into(), format!("Stagger {kind} {created_at}")],
+                vec![
+                    "imeta".into(),
+                    format!("url https://blossom.example/stagger-{kind}-{created_at}.mp4"),
+                    "m video/mp4".into(),
+                    format!("x {}", tag_byte.to_string().repeat(64)),
+                ],
+            ],
+        )
+    };
+
+    let seed_a = make_event(34236, 100, '0');
+    let seed_b = make_event(34235, 100, '1');
+    let mut server = mockito::Server::new_async().await;
+    let _seed_a = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": seed_a }], "next_cursor": 100, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _seed_b = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": seed_b }], "next_cursor": 100, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let rest = FunnelcakeRestClient::new(server.url());
+    let pipeline = build_runtime_pipeline(pool.clone(), FlakyPublisher::default());
+    let mut continuation = RestIngestContinuation::default();
+
+    run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "stagger-source",
+        &pipeline,
+        &[34236, 34235],
+        2,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("cold start seed");
+
+    // Staggered gap case 1: cursor = 100, limit = 2, max_pages = 2.
+    // Poll 1: kind 34236 has [103, 102, 101, 100] -> opens gap at before=102;
+    // kind 34235 has [102, 101, 100] -> closes down to 100 and records covered_through=101.
+    // Before Poll 2, kind 34235 receives 103. Without covered_through, Poll 2
+    // would open a new gap on 34235 while 34236 closes, alternating forever.
+    let a_103 = make_event(34236, 103, 'a');
+    let a_102 = make_event(34236, 102, 'b');
+    let a_101 = make_event(34236, 101, 'c');
+    let b_103 = make_event(34235, 103, 'd');
+    let b_102 = make_event(34235, 102, 'e');
+    let b_101 = make_event(34235, 101, 'f');
+
+    let _p1_a1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": a_103 }, { "event": a_102 }], "next_cursor": 102, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p1_a2 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2&before=103".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": a_102 }, { "event": a_101 }], "next_cursor": 101, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p1_b1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_102 }, { "event": b_101 }], "next_cursor": 101, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p1_b2 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2&before=102".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_101 }, { "event": seed_b }], "next_cursor": 100, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let r1 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "stagger-source",
+        &pipeline,
+        &[34236, 34235],
+        2,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("staggered poll 1");
+    assert_eq!(r1.processed, 5);
+    assert!(continuation.has_pending_gap());
+
+    // Poll 2: kind 34236 resumes from before=102 -> [a_101, seed_a] (closes).
+    // kind 34235 sweeps [b_103, b_102] -> [b_102, b_101] and stops at covered_through=101!
+    let _p2_a1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2&before=102".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": a_101 }, { "event": seed_a }], "next_cursor": 100, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p2_b1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_103 }, { "event": b_102 }], "next_cursor": 102, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p2_b2 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2&before=103".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_102 }, { "event": b_101 }], "next_cursor": 101, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let r2 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "stagger-source",
+        &pipeline,
+        &[34236, 34235],
+        2,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("staggered poll 2 should close both kinds");
+    assert_eq!(r2.processed, 4);
+    assert!(!continuation.has_pending_gap());
+    {
+        let mut conn = pool.get().expect("db checkout");
+        let offset = get_ingest_offset(&mut conn, "stagger-source")
+            .unwrap()
+            .unwrap();
+        assert_eq!(offset.last_created_at.timestamp(), 103);
+        for ev in [&a_101, &a_102, &a_103, &b_101, &b_102, &b_103] {
+            assert!(
+                get_publish_job(&mut conn, &ev.id).unwrap().is_some(),
+                "expected staggered event {} at {} to be enqueued",
+                ev.id,
+                ev.created_at
+            );
+        }
+    }
+
+    // Staggered gap case 2 (3-poll handoff, max_pages = 1, cursor = 103):
+    // Poll 1: kind 34236 opens gap on [106, 105] (gap_top=106); kind 34235 closes on [104, 103].
+    // Poll 2: kind 34236 closes [105, 104] -> [104, 103] (covered_through[34236]=105);
+    //         meanwhile kind 34235 receives [106, 105] and opens a staggered gap!
+    // Poll 3: kind 34236 stops on page 1 at 105 <= covered_through[34236] (no re-open!),
+    //         kind 34235 finishes [105, 104] (104 <= 103? no, reaches 103), both close cleanly!
+    let a_106 = make_event(34236, 106, '2');
+    let a_105 = make_event(34236, 105, '3');
+    let b_106 = make_event(34235, 106, '4');
+    let b_105 = make_event(34235, 105, '5');
+    let b_104 = make_event(34235, 104, '6');
+
+    let _s1_a = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": a_106 }, { "event": a_105 }], "next_cursor": 105, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _s1_b = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_104 }, { "event": b_103 }], "next_cursor": 103, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let _s2_a = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2&before=106".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": a_105 }, { "event": a_103 }], "next_cursor": 103, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _s2_b = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_106 }, { "event": b_105 }], "next_cursor": 105, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let _s3_a = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": a_106 }, { "event": a_105 }], "next_cursor": 105, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _s3_b = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2&before=106".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_105 }, { "event": b_104 }], "next_cursor": 104, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _s4_a = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=2".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": a_106 }, { "event": a_105 }], "next_cursor": 105, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _s4_b = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=2&before=105".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": b_104 }, { "event": b_103 }], "next_cursor": 103, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    for poll in 1..=3 {
+        run_rest_ingest_once_with_continuation(
+            &rest,
+            &pool,
+            "stagger-source",
+            &pipeline,
+            &[34236, 34235],
+            2,
+            1,
+            &mut continuation,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("staggered handoff poll {poll} failed: {e:#}"));
+        assert!(
+            continuation.has_pending_gap(),
+            "poll {poll} should still be draining"
+        );
+    }
+
+    run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "stagger-source",
+        &pipeline,
+        &[34236, 34235],
+        2,
+        1,
+        &mut continuation,
+    )
+    .await
+    .expect("staggered handoff poll 4 should terminate");
+    assert!(!continuation.has_pending_gap());
+
+    let mut conn = pool.get().expect("db checkout");
+    let offset = get_ingest_offset(&mut conn, "stagger-source")
+        .unwrap()
+        .unwrap();
+    assert_eq!(offset.last_created_at.timestamp(), 106);
+}
+
+#[tokio::test]
+async fn rest_ingest_cold_start_fails_closed_on_empty_page_with_has_more() {
+    let _guard = test_db_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    let pool = divine_bridge_db::build_pool(&database_url).expect("test pool");
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let pubkey = hex::encode(keypair.x_only_public_key().0.serialize());
+    {
+        let mut conn = pool.get().expect("db checkout");
+        insert_ready_account(
+            &mut conn,
+            &pubkey,
+            "did:plc:coldstart",
+            "coldstart.divine.video",
+        );
+    }
+
+    let ev_100 = make_signed_event_with_keypair(
+        &keypair,
+        34235,
+        100,
+        "cold-100",
+        vec![
+            vec!["d".into(), "cold-100".into()],
+            vec![
+                "imeta".into(),
+                "url https://blossom.example/cold-100.mp4".into(),
+                "m video/mp4".into(),
+                format!("x {}", "a".repeat(64)),
+            ],
+        ],
+    );
+    let ev_200 = make_signed_event_with_keypair(
+        &keypair,
+        34236,
+        200,
+        "cold-200",
+        vec![
+            vec!["d".into(), "cold-200".into()],
+            vec![
+                "imeta".into(),
+                "url https://blossom.example/cold-200.mp4".into(),
+                "m video/mp4".into(),
+                format!("x {}", "b".repeat(64)),
+            ],
+        ],
+    );
+
+    let mut server = mockito::Server::new_async().await;
+    // Attempt 1: kind 34235 succeeds at 100, then kind 34236 returns an
+    // inconsistent empty page with has_more=true -> must fail closed WITHOUT
+    // seeding ingest_offsets at 100.
+    let _bad_34235 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=50".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_100 }], "next_cursor": 100, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _bad_34236 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=50".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(json!({ "videos": [], "next_cursor": null, "has_more": true }).to_string())
+        .expect(1)
+        .create_async()
+        .await;
+
+    let rest = FunnelcakeRestClient::new(server.url());
+    let pipeline = build_runtime_pipeline(pool.clone(), FlakyPublisher::default());
+    let mut continuation = RestIngestContinuation::default();
+
+    let err = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "cold-source",
+        &pipeline,
+        &[34235, 34236],
+        50,
+        5,
+        &mut continuation,
+    )
+    .await
+    .expect_err("cold start must fail closed on empty page with has_more=true");
+    assert!(err.to_string().contains("empty page"));
+    {
+        let mut conn = pool.get().expect("db checkout");
+        assert!(
+            get_ingest_offset(&mut conn, "cold-source")
+                .unwrap()
+                .is_none(),
+            "failed cold start must not persist a partial cursor"
+        );
+    }
+
+    // Attempt 2: both kinds respond cleanly -> seeds cursor at max (200) with 0 processed.
+    let _ok_34235 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=50".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_100 }], "next_cursor": 100, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _ok_34236 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=50".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_200 }], "next_cursor": 200, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let seeded = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "cold-source",
+        &pipeline,
+        &[34235, 34236],
+        50,
+        5,
+        &mut continuation,
+    )
+    .await
+    .expect("healthy cold start should succeed across both kinds");
+    assert!(seeded.cold_start_seeded);
+    assert_eq!(seeded.processed, 0);
+
+    let mut conn = pool.get().expect("db checkout");
+    let offset = get_ingest_offset(&mut conn, "cold-source")
+        .unwrap()
+        .unwrap();
+    assert_eq!(offset.last_created_at.timestamp(), 200);
+}
