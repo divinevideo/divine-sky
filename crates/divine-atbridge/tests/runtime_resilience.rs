@@ -29,8 +29,9 @@ use divine_atbridge::publisher::SessionProvider;
 use divine_atbridge::run_bridge_session;
 use divine_atbridge::runtime::{
     enqueue_live_event, run_publish_worker_once, run_publish_worker_once_with_heartbeat,
-    run_rest_ingest_once, run_service_with_pool_until, run_service_with_state, DbAccountStore,
-    DbRecordStore, DbSessionProvider, SharedConnection, WorkerRunResult,
+    run_rest_ingest_once, run_rest_ingest_once_with_continuation, run_service_with_pool_until,
+    run_service_with_state, DbAccountStore, DbRecordStore, DbSessionProvider,
+    RestIngestContinuation, SharedConnection, WorkerRunResult,
 };
 use divine_bridge_db::models::NewPublishJob;
 use divine_bridge_db::{
@@ -1729,6 +1730,7 @@ async fn run_service_with_state_returns_error_for_unreachable_database() {
 async fn watchdog_reuses_pool_recovers_after_disconnect_and_records_failures() {
     let _guard = test_db_lock().lock().unwrap_or_else(|e| e.into_inner());
     let database_url = test_database_url();
+    let expected_db = common::assert_disposable_local_test_database(&database_url);
     reset_database(&database_url);
 
     let health = RuntimeHealthState::new();
@@ -1775,11 +1777,19 @@ async fn watchdog_reuses_pool_recovers_after_disconnect_and_records_failures() {
     spawn_handle.abort();
     let _ = spawn_handle.await;
 
+    // Tag this watchdog loop's Postgres connection with a unique
+    // application_name so we can look up and terminate ONLY its exact backend
+    // PID without touching any other sessions in the local database.
+    let watchdog_app_name = format!("atbridge-watchdog-test-{}", uuid::Uuid::new_v4());
+    let separator = if database_url.contains('?') { '&' } else { '?' };
+    let watchdog_database_url =
+        format!("{database_url}{separator}application_name={watchdog_app_name}");
+
     // Run the watchdog loop with graceful shutdown to verify cached pool reuse
-    // and reconnect after Postgres terminates the idle backend.
+    // and reconnect after Postgres terminates ONLY the watchdog's idle backend.
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(divine_atbridge::health::run_watchdog_loop_until(
-        database_url.clone(),
+        watchdog_database_url,
         health.clone(),
         Duration::from_millis(20),
         async move {
@@ -1815,27 +1825,38 @@ async fn watchdog_reuses_pool_recovers_after_disconnect_and_records_failures() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Terminate the watchdog's idle Postgres backend and flip the row back to
-    // failed to prove the cached pool transparently reconnects.
-    {
-        #[derive(diesel::QueryableByName)]
-        struct TerminatedCountRow {
-            #[diesel(sql_type = diesel::sql_types::BigInt)]
-            terminated: i64,
-        }
-
+    // Look up and terminate ONLY this watchdog pool's exact Postgres backend
+    // PID, then flip the row back to failed and prove the pool reconnects with
+    // a fresh backend PID.
+    let terminated_pid = {
         let mut conn = PgConnection::establish(&database_url).expect("db connect");
-        let row: TerminatedCountRow = diesel::sql_query(
-            "SELECT COUNT(*) FILTER (WHERE terminated) AS terminated \
-             FROM (SELECT pg_terminate_backend(pid) AS terminated \
-                   FROM pg_stat_activity \
-                   WHERE datname = current_database() AND pid <> pg_backend_pid()) t",
+        common::assert_connected_test_database(&mut conn, &expected_db);
+        let pid = diesel::sql_query(
+            "SELECT pid \
+             FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND application_name = $1 \
+               AND pid <> pg_backend_pid()",
         )
-        .get_result(&mut conn)
-        .expect("terminate sibling backends");
+        .bind::<diesel::sql_types::Text, _>(&watchdog_app_name)
+        .get_result::<BackendPidRow>(&mut conn)
+        .expect("watchdog backend PID should be active in pg_stat_activity")
+        .pid;
+        let row = diesel::sql_query(
+            "SELECT pg_terminate_backend(pid, 5000) AS terminated \
+             FROM pg_stat_activity \
+             WHERE pid = $1 \
+               AND datname = current_database() \
+               AND application_name = $2 \
+               AND pid <> pg_backend_pid()",
+        )
+        .bind::<diesel::sql_types::Int4, _>(pid)
+        .bind::<diesel::sql_types::Text, _>(&watchdog_app_name)
+        .get_result::<TerminateBackendRow>(&mut conn)
+        .expect("targeted watchdog backend termination should succeed");
         assert!(
-            row.terminated >= 1,
-            "expected at least one watchdog backend to be terminated"
+            row.terminated,
+            "expected watchdog backend PID {pid} to terminate before reconnection check"
         );
         diesel::sql_query(
             "UPDATE account_links SET publish_backfill_state = 'failed' \
@@ -1843,7 +1864,8 @@ async fn watchdog_reuses_pool_recovers_after_disconnect_and_records_failures() {
         )
         .execute(&mut conn)
         .expect("mark backfill failed again");
-    }
+        pid
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while health.watchdog_metrics().failed_backfills != 1 {
         assert!(
@@ -1851,6 +1873,24 @@ async fn watchdog_reuses_pool_recovers_after_disconnect_and_records_failures() {
             "cached watchdog pool should reconnect after backend termination"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let mut conn = PgConnection::establish(&database_url).expect("db connect");
+        let reconnected_pid = diesel::sql_query(
+            "SELECT pid \
+             FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND application_name = $1 \
+               AND pid <> pg_backend_pid()",
+        )
+        .bind::<diesel::sql_types::Text, _>(&watchdog_app_name)
+        .get_result::<BackendPidRow>(&mut conn)
+        .expect("reconnected watchdog backend PID should be active")
+        .pid;
+        assert_ne!(
+            reconnected_pid, terminated_pid,
+            "watchdog pool should establish a new Postgres backend PID after termination"
+        );
     }
     let _ = shutdown_tx.send(());
     handle
@@ -1897,4 +1937,430 @@ async fn watchdog_reuses_pool_recovers_after_disconnect_and_records_failures() {
     bad_handle
         .await
         .expect("unreachable-DB watchdog loop should shut down cleanly");
+}
+
+#[tokio::test]
+async fn rest_ingest_continuation_drains_paginated_gap_without_skipping_events() {
+    let _guard = test_db_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let database_url = test_database_url();
+    reset_database(&database_url);
+
+    let pool = divine_bridge_db::build_pool(&database_url).expect("test pool");
+    let secp = Secp256k1::new();
+    let keypair = Keypair::new(&secp, &mut OsRng);
+    let pubkey = hex::encode(keypair.x_only_public_key().0.serialize());
+    {
+        let mut conn = pool.get().expect("db checkout");
+        insert_ready_account(&mut conn, &pubkey, "did:plc:gaptest", "gap.divine.video");
+    }
+
+    let make_kind_event = |kind: u64, created_at: i64, tag_byte: char| {
+        make_signed_event_with_keypair(
+            &keypair,
+            kind,
+            created_at,
+            &format!("video-{kind}-{created_at}"),
+            vec![
+                vec!["d".into(), format!("vid-{kind}-{created_at}")],
+                vec!["title".into(), format!("Video {created_at}")],
+                vec![
+                    "imeta".into(),
+                    format!("url https://blossom.example/{kind}-{created_at}.mp4"),
+                    "m video/mp4".into(),
+                    format!("x {}", tag_byte.to_string().repeat(64)),
+                ],
+            ],
+        )
+    };
+
+    // Seed cursor at timestamp 100 via cold start.
+    let seed_event = make_kind_event(34236, 100, '0');
+    let mut server = mockito::Server::new_async().await;
+    let _seed_34236 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("limit".into(), "1".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "videos": [{ "event": seed_event }],
+                "next_cursor": 100,
+                "has_more": true
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _seed_34235 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34235".into()),
+            mockito::Matcher::UrlEncoded("limit".into(), "1".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "videos": [],
+                "next_cursor": null,
+                "has_more": false
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let rest = FunnelcakeRestClient::new(server.url());
+    let pipeline = build_runtime_pipeline(pool.clone(), FlakyPublisher::default());
+    let mut continuation = RestIngestContinuation::default();
+
+    let seeded = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        1,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("cold start should seed cursor");
+    assert!(seeded.cold_start_seeded);
+    assert!(!continuation.has_pending_gap());
+
+    // Simulate > 5 * limit new events (6 events at 101..=106 on kind 34236 with
+    // limit = 1 and max_pages = 2, plus 1 closed event at 108 on kind 34235).
+    let ev_106 = make_kind_event(34236, 106, '6');
+    let ev_105 = make_kind_event(34236, 105, '5');
+    let ev_104 = make_kind_event(34236, 104, '4');
+    let ev_103 = make_kind_event(34236, 103, '3');
+    let ev_102 = make_kind_event(34236, 102, '2');
+    let ev_101 = make_kind_event(34236, 101, '1');
+    let ev_108 = make_kind_event(34235, 108, '8');
+
+    // Poll 1: kind 34236 fetches 106, 105 (hits max_pages=2, gap at before=105);
+    // kind 34235 fetches 108 (closed, has_more=false).
+    let _p1_106 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=1".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_106 }], "next_cursor": 106, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p1_105 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "106".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_105 }], "next_cursor": 105, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p1_108 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=1".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_108 }], "next_cursor": null, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    // Poll 2 (draining kind 34236 only; kind 34235 skipped while draining):
+    // fetches 104, 103 (still unclosed at before=103).
+    let _p2_104 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "105".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_104 }], "next_cursor": 104, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p2_103 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "104".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_103 }], "next_cursor": 103, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    // Poll 3 (draining kind 34236): fetches 102, 101 (has_more=true, next=101).
+    let _p3_102 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "103".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_102 }], "next_cursor": 102, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _p3_101 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "102".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_101 }], "next_cursor": 101, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    // Poll 4 (draining kind 34236): fetches seed_event (100 <= cursor) -> closes gap!
+    let _p4_100 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "101".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": seed_event }], "next_cursor": 100, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    // Poll 1: cursor must stay at 100 while gap is open.
+    let r1 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        1,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("poll 1");
+    assert_eq!(r1.processed, 3);
+    assert!(continuation.has_pending_gap());
+    {
+        let mut conn = pool.get().expect("db checkout");
+        let offset = get_ingest_offset(&mut conn, "gap-source").unwrap().unwrap();
+        assert_eq!(
+            offset.last_created_at.timestamp(),
+            100,
+            "cursor must not advance past unclosed pagination gap"
+        );
+    }
+
+    // Poll 2 & Poll 3: drain 104, 103, 102, 101; cursor still stays at 100.
+    let r2 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        1,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("poll 2");
+    assert_eq!(r2.processed, 2);
+    assert!(continuation.has_pending_gap());
+
+    let r3 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        1,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("poll 3");
+    assert_eq!(r3.processed, 2);
+    assert!(continuation.has_pending_gap());
+
+    // Poll 4: reaches cursor 100 -> closes gap and advances cursor to ceiling 106.
+    let r4 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        1,
+        2,
+        &mut continuation,
+    )
+    .await
+    .expect("poll 4");
+    assert_eq!(r4.processed, 0);
+    assert!(!continuation.has_pending_gap());
+
+    {
+        let mut conn = pool.get().expect("db checkout");
+        let offset = get_ingest_offset(&mut conn, "gap-source").unwrap().unwrap();
+        assert_eq!(
+            offset.last_created_at.timestamp(),
+            106,
+            "cursor should advance to safe ceiling once gap closes"
+        );
+        for ev in [
+            &ev_101, &ev_102, &ev_103, &ev_104, &ev_105, &ev_106, &ev_108,
+        ] {
+            assert!(
+                get_publish_job(&mut conn, &ev.id).unwrap().is_some(),
+                "expected event at {} to be enqueued without skipping",
+                ev.created_at
+            );
+        }
+    }
+
+    // Verify dual-kind gap takes the minimum safe ceiling across gap-hitting kinds:
+    // kind 34236 newest = 112 (gap), kind 34235 newest = 110 (lower ceiling -> replaces).
+    let ev_112 = make_kind_event(34236, 112, 'a');
+    let ev_110 = make_kind_event(34235, 110, 'b');
+    let _dual_34236_p1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34236&limit=1".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_112 }], "next_cursor": 112, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _dual_34235_p1 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::Exact(
+            "sort=recent&kind=34235&limit=1".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_110 }], "next_cursor": 110, "has_more": true })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _dual_34236_p2 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34236".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "112".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_106 }], "next_cursor": 106, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let _dual_34235_p2 = server
+        .mock("GET", "/videos/events")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("kind".into(), "34235".into()),
+            mockito::Matcher::UrlEncoded("before".into(), "110".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({ "videos": [{ "event": ev_106 }], "next_cursor": 106, "has_more": false })
+                .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let d1 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        1,
+        1,
+        &mut continuation,
+    )
+    .await
+    .expect("dual gap poll 1");
+    assert_eq!(d1.processed, 2);
+    assert!(continuation.has_pending_gap());
+
+    let d2 = run_rest_ingest_once_with_continuation(
+        &rest,
+        &pool,
+        "gap-source",
+        &pipeline,
+        &[34236, 34235],
+        1,
+        1,
+        &mut continuation,
+    )
+    .await
+    .expect("dual gap poll 2");
+    assert_eq!(d2.processed, 0);
+    assert!(!continuation.has_pending_gap());
+
+    let mut conn = pool.get().expect("db checkout");
+    let offset = get_ingest_offset(&mut conn, "gap-source").unwrap().unwrap();
+    assert_eq!(
+        offset.last_created_at.timestamp(),
+        110,
+        "dual-kind gap should advance cursor to minimum safe ceiling (110, not 112)"
+    );
 }

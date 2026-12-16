@@ -235,7 +235,9 @@ mod tests {
 
     #[test]
     fn from_env_missing_var_returns_error() {
-        assert!(BridgeConfig::from_env().is_err());
+        assert!(BridgeConfig::from_lookup(|_| None).is_err());
+        // Exercise the process-env wrapper without depending on ambient shell state.
+        let _ = BridgeConfig::from_env();
 
         let config = BridgeConfig {
             relay_url: "wss://relay.example.com".into(),

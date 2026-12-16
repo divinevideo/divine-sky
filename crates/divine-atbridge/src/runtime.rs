@@ -466,9 +466,17 @@ fn publish_job_envelope(job: &PublishJob) -> PublishJobEnvelope {
     }
 }
 
-pub async fn enqueue_live_event<A, R, F, U, P>(
+const REST_INGEST_TARGET_EVENTS_PER_POLL: usize = 500;
+const REST_INGEST_MAX_PAGES_CAP: usize = 25;
+
+fn rest_ingest_max_pages(limit: u32) -> usize {
+    REST_INGEST_TARGET_EVENTS_PER_POLL
+        .div_ceil(limit.max(1) as usize)
+        .min(REST_INGEST_MAX_PAGES_CAP)
+}
+
+async fn enqueue_live_event_without_cursor<A, R, F, U, P>(
     connection: &SharedConnection,
-    relay_source_name: &str,
     pipeline: &BridgePipeline<A, R, F, U, P>,
     event: &NostrEvent,
 ) -> Result<()>
@@ -510,7 +518,43 @@ where
         QueueDecision::Skip { .. } => {}
     }
 
+    Ok(())
+}
+
+pub async fn enqueue_live_event<A, R, F, U, P>(
+    connection: &SharedConnection,
+    relay_source_name: &str,
+    pipeline: &BridgePipeline<A, R, F, U, P>,
+    event: &NostrEvent,
+) -> Result<()>
+where
+    A: AccountStore,
+    R: RecordStore,
+    F: crate::pipeline::BlobFetcher,
+    U: crate::pipeline::BlobUploader,
+    P: crate::pipeline::PdsPublisher,
+{
+    enqueue_live_event_without_cursor(connection, pipeline, event).await?;
     persist_relay_cursor(connection, relay_source_name, &event.id, event.created_at).await
+}
+
+/// Cross-poll backward-pagination continuation state for REST live ingest.
+///
+/// When a poll hits `max_pages` before reaching the persisted `ingest_offsets`
+/// cursor, the unclosed `before` boundary per kind is saved here and the shared
+/// cursor is held behind the gap until subsequent polls drain back to the prior
+/// cursor (preventing silent skips when `RELAY_REST_LIMIT` is lowered or after
+/// an upstream outage burst).
+#[derive(Clone, Default)]
+pub struct RestIngestContinuation {
+    pending_before: std::collections::BTreeMap<u64, i64>,
+    safe_cursor_ceiling: Option<(i64, String)>,
+}
+
+impl RestIngestContinuation {
+    pub fn has_pending_gap(&self) -> bool {
+        !self.pending_before.is_empty()
+    }
 }
 
 /// Outcome of a single REST ingest poll.
@@ -544,6 +588,11 @@ fn select_new_events(events: Vec<NostrEvent>, cursor: Option<i64>) -> Vec<NostrE
 /// (newest-first, paginating backward until we reach the stored cursor or hit
 /// `max_pages`), then enqueue the genuinely-new ones oldest-first.
 ///
+/// If a kind exhausts `max_pages` before reaching the stored cursor, the shared
+/// `ingest_offsets` cursor is NOT advanced past the unclosed pagination gap; use
+/// [`run_rest_ingest_once_with_continuation`] across polls to drain the gap
+/// losslessly.
+///
 /// Cold start (no stored cursor): seed the cursor to the newest existing event
 /// and process nothing, so we never replay all history as "live" crossposts.
 #[allow(clippy::too_many_arguments)]
@@ -563,15 +612,62 @@ where
     U: crate::pipeline::BlobUploader,
     P: crate::pipeline::PdsPublisher,
 {
+    let mut continuation = RestIngestContinuation::default();
+    run_rest_ingest_once_with_continuation(
+        rest,
+        connection,
+        relay_source_name,
+        pipeline,
+        kinds,
+        limit,
+        max_pages,
+        &mut continuation,
+    )
+    .await
+}
+
+/// Run one REST live-ingest poll while preserving backward-pagination
+/// continuation state across polls when a kind exceeds `max_pages`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_rest_ingest_once_with_continuation<A, R, F, U, P>(
+    rest: &crate::funnelcake_rest::FunnelcakeRestClient,
+    connection: &SharedConnection,
+    relay_source_name: &str,
+    pipeline: &BridgePipeline<A, R, F, U, P>,
+    kinds: &[u64],
+    limit: u32,
+    max_pages: usize,
+    continuation: &mut RestIngestContinuation,
+) -> Result<RestIngestOutcome>
+where
+    A: AccountStore,
+    R: RecordStore,
+    F: crate::pipeline::BlobFetcher,
+    U: crate::pipeline::BlobUploader,
+    P: crate::pipeline::PdsPublisher,
+{
     let cursor = load_relay_cursor(connection, relay_source_name).await?;
     let cold_start = cursor.is_none();
+    let was_draining = !cold_start && !continuation.pending_before.is_empty();
+    let mut next_continuation = if cold_start {
+        RestIngestContinuation::default()
+    } else {
+        continuation.clone()
+    };
 
     let mut fetched: Vec<NostrEvent> = Vec::new();
     let mut newest: Option<(i64, String)> = None;
+    let page_budget = max_pages.max(1);
 
     for &kind in kinds {
-        let mut before: Option<i64> = None;
-        for _ in 0..max_pages.max(1) {
+        if was_draining && !next_continuation.pending_before.contains_key(&kind) {
+            continue;
+        }
+        let mut before = next_continuation.pending_before.get(&kind).copied();
+        let mut kind_newest: Option<(i64, String)> = None;
+        let mut gap_before: Option<i64> = None;
+
+        for page_idx in 0..page_budget {
             let page = rest.fetch_video_events(kind, before, limit).await?;
             if page.events.is_empty() {
                 break;
@@ -586,6 +682,13 @@ where
                 {
                     newest = Some((ev.created_at, ev.id.clone()));
                 }
+                if kind_newest
+                    .as_ref()
+                    .map(|(c, _)| ev.created_at > *c)
+                    .unwrap_or(true)
+                {
+                    kind_newest = Some((ev.created_at, ev.id.clone()));
+                }
                 if let Some(c) = cursor {
                     if ev.created_at <= c {
                         reached_cursor = true;
@@ -595,10 +698,33 @@ where
             fetched.extend(page.events.iter().cloned());
 
             // Cold start only needs the newest event to seed; one page per kind.
-            if cold_start || reached_cursor || !page.has_more || page.next_cursor.is_none() {
+            let has_next =
+                page.has_more && page.next_cursor.is_some() && page.next_cursor != before;
+            if cold_start || reached_cursor || !has_next {
                 break;
             }
-            before = page.next_cursor;
+            if page_idx + 1 == page_budget {
+                gap_before = page.next_cursor;
+            } else {
+                before = page.next_cursor;
+            }
+        }
+
+        if let Some(next_before) = gap_before {
+            next_continuation.pending_before.insert(kind, next_before);
+            if !was_draining {
+                let candidate = kind_newest.expect("non-empty page records newest event");
+                let replace = next_continuation
+                    .safe_cursor_ceiling
+                    .as_ref()
+                    .map(|(cur, _)| candidate.0 < *cur)
+                    .unwrap_or(true);
+                if replace {
+                    next_continuation.safe_cursor_ceiling = Some(candidate);
+                }
+            }
+        } else {
+            next_continuation.pending_before.remove(&kind);
         }
     }
 
@@ -606,6 +732,7 @@ where
         if let Some((created_at, id)) = &newest {
             persist_relay_cursor(connection, relay_source_name, id, *created_at).await?;
         }
+        *continuation = next_continuation;
         return Ok(RestIngestOutcome {
             processed: 0,
             cold_start_seeded: newest.is_some(),
@@ -614,9 +741,24 @@ where
 
     let new_events = select_new_events(fetched, cursor);
     let processed = new_events.len();
-    for ev in &new_events {
-        enqueue_live_event(connection, relay_source_name, pipeline, ev).await?;
+    let defer_cursor = was_draining || !next_continuation.pending_before.is_empty();
+    if defer_cursor {
+        for ev in &new_events {
+            enqueue_live_event_without_cursor(connection, pipeline, ev).await?;
+        }
+        if next_continuation.pending_before.is_empty() {
+            let (created_at, id) = next_continuation
+                .safe_cursor_ceiling
+                .take()
+                .expect("draining continuation tracks cursor ceiling");
+            persist_relay_cursor(connection, relay_source_name, &id, created_at).await?;
+        }
+    } else {
+        for ev in &new_events {
+            enqueue_live_event(connection, relay_source_name, pipeline, ev).await?;
+        }
     }
+    *continuation = next_continuation;
 
     Ok(RestIngestOutcome {
         processed,
@@ -968,21 +1110,24 @@ where
     );
     const REST_INGEST_KINDS: [u64; 2] = [34236, 34235];
     let rest_ingest_limit = config.relay_rest_limit.clamp(1, MAX_RELAY_REST_LIMIT);
-    const REST_INGEST_MAX_PAGES: usize = 5;
+    let rest_ingest_max_pages = rest_ingest_max_pages(rest_ingest_limit);
 
-    tracing::info!(rest_url = %config.relay_rest_url, source = %config.relay_source_name, poll_interval_secs = config.relay_poll_interval_secs, rest_timeout_secs = config.relay_rest_timeout_secs, rest_limit = rest_ingest_limit, "starting REST live-ingest poll loop");
+    tracing::info!(rest_url = %config.relay_rest_url, source = %config.relay_source_name, poll_interval_secs = config.relay_poll_interval_secs, rest_timeout_secs = config.relay_rest_timeout_secs, rest_limit = rest_ingest_limit, rest_max_pages = rest_ingest_max_pages, "starting REST live-ingest poll loop");
 
     let poll_interval = Duration::from_secs(config.relay_poll_interval_secs.max(1));
     let ticker = delay_interval(poll_interval);
+    let continuation = tokio::sync::Mutex::new(RestIngestContinuation::default());
     run_supervised_loop(background_tasks, ticker, shutdown, || async {
-        let outcome = run_rest_ingest_once(
+        let mut continuation = continuation.lock().await;
+        let outcome = run_rest_ingest_once_with_continuation(
             &rest,
             &connection,
             &config.relay_source_name,
             pipeline.as_ref(),
             &REST_INGEST_KINDS,
             rest_ingest_limit,
-            REST_INGEST_MAX_PAGES,
+            rest_ingest_max_pages,
+            &mut continuation,
         )
         .await;
         handle_rest_ingest_outcome(
@@ -1420,5 +1565,15 @@ mod tests {
             times[2].duration_since(times[1]) >= Duration::from_millis(20),
             "ticker.reset() should preserve the normal cadence after backoff recovery"
         );
+    }
+
+    #[test]
+    fn rest_ingest_max_pages_scales_with_limit_and_caps_at_25() {
+        assert_eq!(rest_ingest_max_pages(100), 5);
+        assert_eq!(rest_ingest_max_pages(50), 10);
+        assert_eq!(rest_ingest_max_pages(25), 20);
+        assert_eq!(rest_ingest_max_pages(20), 25);
+        assert_eq!(rest_ingest_max_pages(1), 25);
+        assert_eq!(rest_ingest_max_pages(0), 25);
     }
 }

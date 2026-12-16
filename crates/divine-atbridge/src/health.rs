@@ -286,10 +286,10 @@ fn count_watchdog_metrics(conn: &mut PgConnection) -> Result<WatchdogMetrics> {
 /// Build a single-connection pool for the sequential watchdog loop.
 ///
 /// Uses `max_size(1)`, `min_idle(Some(0))`, and `build_unchecked` so pool
-/// construction never blocks the async runtime, reuses one persistent
-/// connection (transparently reconnecting after Postgres restarts) without
-/// doubling the service's main `DB_POOL_MAX_SIZE` footprint, and does not
-/// spawn detached `r2d2` background replacement connects.
+/// construction never blocks async startup, avoids eager idle-connection fill,
+/// and reuses one persistent connection (transparently reconnecting after
+/// Postgres restarts) without doubling the service's main `DB_POOL_MAX_SIZE`
+/// footprint.
 fn build_watchdog_pool(database_url: &str) -> DbPool {
     let manager = ConnectionManager::<PgConnection>::new(database_url);
     Pool::builder()
@@ -341,6 +341,9 @@ pub async fn run_watchdog_once(database_url: String, runtime: RuntimeHealthState
     run_watchdog_once_with_pool(pool, runtime).await
 }
 
+/// Run the watchdog poll loop until `shutdown` resolves.
+///
+/// An in-flight tick finishes before `select!` observes `shutdown`.
 #[doc(hidden)]
 pub async fn run_watchdog_loop_until<F>(
     database_url: String,
