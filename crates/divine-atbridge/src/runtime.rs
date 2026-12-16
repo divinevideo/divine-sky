@@ -555,6 +555,17 @@ impl RestIngestContinuation {
     pub fn has_pending_gap(&self) -> bool {
         !self.pending_before.is_empty()
     }
+
+    fn record_cursor_ceiling(&mut self, candidate: (i64, String)) {
+        let replace = self
+            .safe_cursor_ceiling
+            .as_ref()
+            .map(|(cur, _)| candidate.0 < *cur)
+            .unwrap_or(true);
+        if replace {
+            self.safe_cursor_ceiling = Some(candidate);
+        }
+    }
 }
 
 /// Outcome of a single REST ingest poll.
@@ -714,14 +725,7 @@ where
             next_continuation.pending_before.insert(kind, next_before);
             if !was_draining {
                 let candidate = kind_newest.expect("non-empty page records newest event");
-                let replace = next_continuation
-                    .safe_cursor_ceiling
-                    .as_ref()
-                    .map(|(cur, _)| candidate.0 < *cur)
-                    .unwrap_or(true);
-                if replace {
-                    next_continuation.safe_cursor_ceiling = Some(candidate);
-                }
+                next_continuation.record_cursor_ceiling(candidate);
             }
         } else {
             next_continuation.pending_before.remove(&kind);
@@ -1575,5 +1579,16 @@ mod tests {
         assert_eq!(rest_ingest_max_pages(20), 25);
         assert_eq!(rest_ingest_max_pages(1), 25);
         assert_eq!(rest_ingest_max_pages(0), 25);
+    }
+
+    #[test]
+    fn rest_ingest_continuation_tracks_minimum_cursor_ceiling() {
+        let mut cont = RestIngestContinuation::default();
+        cont.record_cursor_ceiling((112, "a".into()));
+        assert_eq!(cont.safe_cursor_ceiling, Some((112, "a".into())));
+        cont.record_cursor_ceiling((110, "b".into()));
+        assert_eq!(cont.safe_cursor_ceiling, Some((110, "b".into())));
+        cont.record_cursor_ceiling((115, "c".into()));
+        assert_eq!(cont.safe_cursor_ceiling, Some((110, "b".into())));
     }
 }
