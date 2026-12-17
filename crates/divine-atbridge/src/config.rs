@@ -9,8 +9,6 @@ const PRODUCTION_DIVINE_PDS_URL: &str = "https://pds.divine.video";
 pub const DEFAULT_BACKFILL_BATCH_SIZE: i64 = 25;
 pub const DEFAULT_BACKFILL_PLANNER_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_RELAY_REST_TIMEOUT_SECS: u64 = 20;
-pub const DEFAULT_RELAY_REST_LIMIT: u32 = 100;
-pub const MAX_RELAY_REST_LIMIT: u32 = 100;
 
 /// Configuration for the ATBridge service.
 #[derive(Debug, Clone)]
@@ -27,9 +25,6 @@ pub struct BridgeConfig {
     /// HTTP timeout for each Funnelcake REST live-ingest request, seconds
     /// (RELAY_REST_TIMEOUT_SECS, default 20).
     pub relay_rest_timeout_secs: u64,
-    /// Page size for Funnelcake REST live-ingest requests
-    /// (RELAY_REST_LIMIT, default 100, clamped to 1..=100).
-    pub relay_rest_limit: u32,
     /// rsky-pds XRPC base URL (PDS_URL).
     pub pds_url: String,
     /// Bearer token used for PDS XRPC writes (PDS_AUTH_TOKEN).
@@ -100,10 +95,6 @@ impl BridgeConfig {
                 lookup("RELAY_REST_TIMEOUT_SECS").as_deref(),
                 DEFAULT_RELAY_REST_TIMEOUT_SECS,
             ),
-            relay_rest_limit: parse_rest_limit(
-                lookup("RELAY_REST_LIMIT").as_deref(),
-                DEFAULT_RELAY_REST_LIMIT,
-            ),
             pds_url: lookup("PDS_URL").context("PDS_URL must be set")?,
             pds_auth_token: lookup("PDS_AUTH_TOKEN").context("PDS_AUTH_TOKEN must be set")?,
             blossom_url: lookup("BLOSSOM_URL").context("BLOSSOM_URL must be set")?,
@@ -167,13 +158,6 @@ impl BridgeConfig {
 fn parse_positive_u64(raw: Option<&str>, default: u64) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(default)
-}
-
-fn parse_rest_limit(raw: Option<&str>, default: u32) -> u32 {
-    raw.and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&v| v > 0)
-        .map(|v| v.min(MAX_RELAY_REST_LIMIT))
         .unwrap_or(default)
 }
 
@@ -244,7 +228,6 @@ mod tests {
             relay_rest_url: "https://relay.example.com/api".into(),
             relay_poll_interval_secs: 15,
             relay_rest_timeout_secs: DEFAULT_RELAY_REST_TIMEOUT_SECS,
-            relay_rest_limit: DEFAULT_RELAY_REST_LIMIT,
             pds_url: "https://pds.example.com".into(),
             pds_auth_token: "test-token".into(),
             blossom_url: "https://blossom.example.com".into(),
@@ -276,7 +259,6 @@ mod tests {
             relay_rest_url: "https://relay.example.com/api".into(),
             relay_poll_interval_secs: 15,
             relay_rest_timeout_secs: DEFAULT_RELAY_REST_TIMEOUT_SECS,
-            relay_rest_limit: DEFAULT_RELAY_REST_LIMIT,
             pds_url: "https://pds.staging.dvines.org".into(),
             pds_auth_token: "test-token".into(),
             blossom_url: "https://blossom.example.com".into(),
@@ -375,7 +357,6 @@ mod tests {
             relay_rest_url: "https://relay.example.com/api".into(),
             relay_poll_interval_secs: 15,
             relay_rest_timeout_secs: DEFAULT_RELAY_REST_TIMEOUT_SECS,
-            relay_rest_limit: DEFAULT_RELAY_REST_LIMIT,
             pds_url: "http://pds:2583".into(),
             pds_auth_token: "test-token".into(),
             blossom_url: "https://blossom.example.com".into(),
@@ -423,7 +404,6 @@ mod tests {
             defaults.relay_rest_timeout_secs,
             DEFAULT_RELAY_REST_TIMEOUT_SECS
         );
-        assert_eq!(defaults.relay_rest_limit, DEFAULT_RELAY_REST_LIMIT);
         assert_eq!(defaults.relay_source_name, "nostr-relay");
         assert_eq!(defaults.health_bind_addr, "0.0.0.0:8080");
         assert_eq!(defaults.account_email_domain, "divine.video");
@@ -451,7 +431,6 @@ mod tests {
         );
         vars.insert("RELAY_POLL_INTERVAL_SECS", "0");
         vars.insert("RELAY_REST_TIMEOUT_SECS", "30");
-        vars.insert("RELAY_REST_LIMIT", "250");
         vars.insert("VIDEO_SERVICE_ENABLED", "true");
         vars.insert("WATCHDOG_ENABLED", "true");
         vars.insert("WATCHDOG_INTERVAL_SECS", "60");
@@ -464,13 +443,8 @@ mod tests {
         );
         assert_eq!(overridden.relay_poll_interval_secs, 15);
         assert_eq!(overridden.relay_rest_timeout_secs, 30);
-        assert_eq!(overridden.relay_rest_limit, MAX_RELAY_REST_LIMIT);
         assert!(overridden.video_service_enabled);
         assert!(overridden.watchdog_enabled);
         assert_eq!(overridden.watchdog_interval_secs, 60);
-
-        assert_eq!(parse_rest_limit(Some("25"), 100), 25);
-        assert_eq!(parse_rest_limit(Some("0"), 100), 100);
-        assert_eq!(parse_rest_limit(Some("not-a-number"), 100), 100);
     }
 }
