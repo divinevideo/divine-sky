@@ -15,9 +15,11 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use diesel::prelude::*;
+use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::sql_query;
 use diesel::sql_types::Int8;
 use diesel::PgConnection;
+use divine_bridge_db::DbPool;
 use serde::{Deserialize, Serialize};
 
 use crate::config::BridgeConfig;
@@ -30,7 +32,7 @@ use crate::provisioner::{
 
 const DEGRADED_FAILURE_THRESHOLD: u32 = 3;
 
-/// Independent runtime loops that contribute to `/health/ready`.
+/// Independent runtime loops tracked for health and retry backoff.
 ///
 /// Tracking failure streaks per component prevents two opposite failure modes:
 /// 1. A single transient blip hitting multiple loops once each cannot sum
@@ -38,6 +40,12 @@ const DEGRADED_FAILURE_THRESHOLD: u32 = 3;
 /// 2. One healthy loop (such as REST ingest) cannot clear another loop's
 ///    sustained failure streak and mask a stalled worker or cause 200/503
 ///    readiness flapping.
+///
+/// Upstream REST ingest polling (`RestIngest`) is tracked separately from
+/// Kubernetes pod readiness: when Funnelcake has a brief latency spike, taking
+/// the single bridge pod out of Service endpoints breaks internal `/provision`
+/// traffic without helping ingest recover, while local DB/worker loops still
+/// gate `/health/ready`.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum RuntimeComponent {
     General,
@@ -45,6 +53,14 @@ pub enum RuntimeComponent {
     LiveWorker,
     BackfillWorker,
     BackfillPlanner,
+}
+
+impl RuntimeComponent {
+    /// Whether sustained failures in this component should flip `/health/ready`
+    /// to `503 Service Unavailable`.
+    pub fn affects_readiness(self) -> bool {
+        !matches!(self, Self::RestIngest)
+    }
 }
 
 #[derive(Default)]
@@ -64,6 +80,7 @@ struct RuntimeHealthInner {
     components: HashMap<RuntimeComponent, ComponentHealth>,
     last_error: Option<String>,
     watchdog: WatchdogMetrics,
+    watchdog_consecutive_failures: u32,
 }
 
 /// Point-in-time watchdog gauges surfaced on `/metrics`.
@@ -76,6 +93,21 @@ struct RuntimeHealthInner {
 pub struct WatchdogMetrics {
     pub expired_leases: i64,
     pub failed_backfills: i64,
+}
+
+/// JSON payload returned by `/metrics`.
+///
+/// Preserves the top-level `expired_leases` and `failed_backfills` watchdog
+/// gauges while adding runtime readiness and upstream REST ingest state so
+/// operators can alert on ingest degradation without taking `/health/ready`
+/// offline during transient Funnelcake latency spikes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct MetricsSnapshot {
+    pub expired_leases: i64,
+    pub failed_backfills: i64,
+    pub ready: bool,
+    pub rest_ingest_degraded: bool,
+    pub rest_ingest_consecutive_failures: u32,
 }
 
 impl RuntimeHealthState {
@@ -126,18 +158,61 @@ impl RuntimeHealthState {
             .lock()
             .unwrap()
             .components
-            .values()
-            .all(|state| !state.degraded)
+            .iter()
+            .all(|(component, state)| !component.affects_readiness() || !state.degraded)
     }
 
-    /// Replace the latest watchdog gauge readings.
+    pub fn is_component_degraded(&self, component: RuntimeComponent) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .components
+            .get(&component)
+            .map(|state| state.degraded)
+            .unwrap_or(false)
+    }
+
+    /// Replace the latest watchdog gauge readings and clear its failure streak.
     pub fn record_watchdog(&self, metrics: WatchdogMetrics) {
-        self.inner.lock().unwrap().watchdog = metrics;
+        let mut inner = self.inner.lock().unwrap();
+        inner.watchdog = metrics;
+        inner.watchdog_consecutive_failures = 0;
+    }
+
+    /// Record a watchdog poll failure without affecting pod readiness.
+    pub fn record_watchdog_failure(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.watchdog_consecutive_failures = inner.watchdog_consecutive_failures.saturating_add(1);
+    }
+
+    /// Consecutive failed watchdog poll attempts since the last success.
+    pub fn watchdog_consecutive_failures(&self) -> u32 {
+        self.inner.lock().unwrap().watchdog_consecutive_failures
     }
 
     /// Read the most recent watchdog gauge readings.
     pub fn watchdog_metrics(&self) -> WatchdogMetrics {
         self.inner.lock().unwrap().watchdog
+    }
+
+    /// Build a point-in-time metrics snapshot combining watchdog gauges and
+    /// in-memory runtime component health.
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        let inner = self.inner.lock().unwrap();
+        let ready = inner
+            .components
+            .iter()
+            .all(|(component, state)| !component.affects_readiness() || !state.degraded);
+        let rest_ingest = inner.components.get(&RuntimeComponent::RestIngest);
+        MetricsSnapshot {
+            expired_leases: inner.watchdog.expired_leases,
+            failed_backfills: inner.watchdog.failed_backfills,
+            ready,
+            rest_ingest_degraded: rest_ingest.map(|s| s.degraded).unwrap_or(false),
+            rest_ingest_consecutive_failures: rest_ingest
+                .map(|s| s.consecutive_failures)
+                .unwrap_or(0),
+        }
     }
 
     pub fn next_retry_delay(&self) -> Duration {
@@ -208,16 +283,30 @@ fn count_watchdog_metrics(conn: &mut PgConnection) -> Result<WatchdogMetrics> {
     })
 }
 
-/// Run a single watchdog poll: count stuck leases and failed backfills, store
-/// them on the shared health state, and emit a structured log line.
+/// Build a single-connection pool for the sequential watchdog loop.
 ///
-/// The synchronous Diesel query is offloaded to a blocking thread so it never
-/// stalls the async runtime. Exposed publicly so the runtime (or tests) can
-/// drive it on a custom cadence.
-pub async fn run_watchdog_once(database_url: String, runtime: RuntimeHealthState) -> Result<()> {
+/// Uses `max_size(1)`, `min_idle(Some(0))`, and `build_unchecked` so pool
+/// construction never blocks async startup, avoids eager idle-connection fill,
+/// and reuses one persistent connection (transparently reconnecting after
+/// Postgres restarts) without doubling the service's main `DB_POOL_MAX_SIZE`
+/// footprint.
+fn build_watchdog_pool(database_url: &str) -> DbPool {
+    let manager = ConnectionManager::<PgConnection>::new(database_url);
+    Pool::builder()
+        .max_size(1)
+        .min_idle(Some(0))
+        .connection_timeout(Duration::from_secs(5))
+        .build_unchecked(manager)
+}
+
+/// Run a single watchdog poll using an existing connection pool: count stuck
+/// leases and failed backfills, store them on the shared health state, and emit
+/// a structured log line.
+pub async fn run_watchdog_once_with_pool(pool: DbPool, runtime: RuntimeHealthState) -> Result<()> {
     let metrics = tokio::task::spawn_blocking(move || -> Result<WatchdogMetrics> {
-        let mut conn = PgConnection::establish(&database_url)
-            .with_context(|| "failed to open watchdog database connection")?;
+        let mut conn = pool
+            .get()
+            .context("failed to acquire pooled watchdog database connection")?;
         count_watchdog_metrics(&mut conn)
     })
     .await
@@ -242,24 +331,62 @@ pub async fn run_watchdog_once(database_url: String, runtime: RuntimeHealthState
     Ok(())
 }
 
+/// Run a single watchdog poll using a temporary single-connection pool for
+/// `database_url`.
+///
+/// Kept for callers/tests that pass a database URL directly; long-lived loops
+/// should reuse a `DbPool` via [`run_watchdog_once_with_pool`].
+pub async fn run_watchdog_once(database_url: String, runtime: RuntimeHealthState) -> Result<()> {
+    let pool = build_watchdog_pool(&database_url);
+    run_watchdog_once_with_pool(pool, runtime).await
+}
+
+/// Run the watchdog poll loop until `shutdown` resolves.
+///
+/// An in-flight tick finishes before `select!` observes `shutdown`.
+#[doc(hidden)]
+pub async fn run_watchdog_loop_until<F>(
+    database_url: String,
+    runtime: RuntimeHealthState,
+    interval: Duration,
+    shutdown: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let pool = build_watchdog_pool(&database_url);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = ticker.tick() => {
+                if let Err(error) = run_watchdog_once_with_pool(pool.clone(), runtime.clone()).await {
+                    runtime.record_watchdog_failure();
+                    let error_detail = format!("{error:#}");
+                    tracing::warn!(error = %error_detail, "AT bridge watchdog poll failed");
+                }
+            }
+        }
+    }
+}
+
 /// Spawn a detached task that polls the watchdog metrics on a fixed interval.
 ///
-/// Failures (e.g. a transient database outage) are logged and retried on the
-/// next tick rather than terminating the task.
+/// Reuses a single-connection `DbPool` across ticks (with `min_idle(Some(0))`)
+/// and uses `MissedTickBehavior::Delay` so slow polls never burst-retry.
 pub fn spawn_watchdog(
     database_url: String,
     runtime: RuntimeHealthState,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        loop {
-            ticker.tick().await;
-            if let Err(error) = run_watchdog_once(database_url.clone(), runtime.clone()).await {
-                tracing::warn!(error = %error, "AT bridge watchdog poll failed");
-            }
-        }
-    })
+    tokio::spawn(run_watchdog_loop_until(
+        database_url,
+        runtime,
+        interval,
+        std::future::pending(),
+    ))
 }
 
 #[async_trait]
@@ -352,10 +479,11 @@ async fn health_ready(State(state): State<InternalApiState>) -> StatusCode {
     }
 }
 
-/// Expose the latest watchdog gauges. Reads cached values populated by the
-/// watchdog ticker — never runs a database query inside the request handler.
-async fn metrics(State(state): State<InternalApiState>) -> Json<WatchdogMetrics> {
-    Json(state.runtime.watchdog_metrics())
+/// Expose the latest watchdog gauges and runtime health summary. Reads cached
+/// values populated in memory — never runs a database query inside the request
+/// handler.
+async fn metrics(State(state): State<InternalApiState>) -> Json<MetricsSnapshot> {
+    Json(state.runtime.metrics_snapshot())
 }
 
 async fn provision(
