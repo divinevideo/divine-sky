@@ -92,6 +92,41 @@ fn get_tags<'a>(event: &'a NostrEvent, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// `com.atproto.label.defs#selfLabels` allows at most this many values.
+const MAX_SELF_LABELS: usize = 10;
+/// `com.atproto.label.defs#selfLabel` allows at most this many bytes per value.
+const MAX_SELF_LABEL_BYTES: usize = 128;
+
+/// Self-label values Bluesky blurs or hides; it ignores values it doesn't know.
+const BLUESKY_CONTENT_LABELS: [&str; 4] = ["porn", "sexual", "nudity", "graphic-media"];
+
+/// Collect the distinct content warnings on an event, in tag order.
+///
+/// Divine clients write the first warning as a NIP-36 `content-warning` tag and
+/// every warning as a NIP-32 `["l", "<value>", "content-warning"]` tag, so both
+/// forms have to be read to see them all.
+fn get_content_warnings(event: &NostrEvent) -> Vec<&str> {
+    let mut warnings: Vec<&str> = Vec::new();
+    for tag in &event.tags {
+        let value = match tag.as_slice() {
+            [name, reason, ..] if name == "content-warning" => reason.as_str(),
+            [name, label, namespace, ..]
+                if name == "l"
+                    && namespace == "content-warning"
+                    && !label.trim().is_empty()
+                    && label.len() <= MAX_SELF_LABEL_BYTES =>
+            {
+                label.as_str()
+            }
+            _ => continue,
+        };
+        if !warnings.contains(&value) {
+            warnings.push(value);
+        }
+    }
+    warnings
+}
+
 /// A NIP-71 `text-track` caption reference. Divine emits
 /// `["text-track", "<vtt url>", "<relay hint>"]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,17 +294,26 @@ pub fn translate_nip71_to_post(event: &NostrEvent, blob_ref: &BlobRef) -> Result
 
     // Content warnings + verification status → self-labels
     let labels = {
-        let mut label_values: Vec<SelfLabelValue> = Vec::new();
-
-        // Content warnings
-        for cw in get_tags(event, "content-warning") {
-            label_values.push(SelfLabelValue {
-                val: cw.to_string(),
-            });
-        }
-
         // Verification status (e.g. "verified_mobile" from ProofMode)
-        if get_tag(event, "verification").is_some() || get_tag(event, "proofmode").is_some() {
+        let source_verified =
+            get_tag(event, "verification").is_some() || get_tag(event, "proofmode").is_some();
+
+        // Content warnings. More self-labels than the lexicon allows would make
+        // the post invalid, so past the limit keep the ones Bluesky acts on.
+        let mut warnings = get_content_warnings(event);
+        let max_warnings = MAX_SELF_LABELS - usize::from(source_verified);
+        if warnings.len() > max_warnings {
+            warnings.sort_by_key(|warning| !BLUESKY_CONTENT_LABELS.contains(warning));
+            warnings.truncate(max_warnings);
+        }
+        let mut label_values: Vec<SelfLabelValue> = warnings
+            .into_iter()
+            .map(|warning| SelfLabelValue {
+                val: warning.to_string(),
+            })
+            .collect();
+
+        if source_verified {
             label_values.push(SelfLabelValue {
                 val: "source-verified".to_string(),
             });
@@ -469,6 +513,73 @@ mod tests {
         assert_eq!(labels.type_, "com.atproto.label.defs#selfLabels");
         assert_eq!(labels.values.len(), 1);
         assert_eq!(labels.values[0].val, "nudity");
+    }
+
+    fn self_label_values(tags: Vec<Vec<&str>>) -> Vec<String> {
+        translate_nip71_to_post(&make_event("", tags), &make_blob_ref())
+            .unwrap()
+            .labels
+            .map(|labels| labels.values.into_iter().map(|label| label.val).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn every_content_warning_label_produces_a_self_label() {
+        // Tag layout the Divine app publishes for a video with two warnings.
+        let labels = self_label_values(vec![
+            vec!["content-warning", "violence"],
+            vec!["L", "content-warning"],
+            vec!["l", "violence", "content-warning"],
+            vec!["l", "porn", "content-warning"],
+        ]);
+        assert_eq!(labels, ["violence", "porn"]);
+    }
+
+    #[test]
+    fn nip32_content_warning_is_used_without_a_nip36_reason() {
+        let labels = self_label_values(vec![
+            vec!["content-warning"],
+            vec!["l", "nudity", "content-warning"],
+        ]);
+        assert_eq!(labels, ["nudity"]);
+    }
+
+    #[test]
+    fn unrelated_or_unusable_nip32_labels_are_not_self_labels() {
+        let too_long = "a".repeat(129);
+        let labels = self_label_values(vec![
+            vec!["l", "en", "ISO-639-1"],
+            vec!["l", "porn"],
+            vec!["l", " ", "content-warning"],
+            vec!["l", &too_long, "content-warning"],
+        ]);
+        assert!(labels.is_empty());
+    }
+
+    #[test]
+    fn self_labels_stay_within_the_lexicon_limit() {
+        let mut tags = vec![vec!["verification", "verified_mobile"]];
+        for warning in [
+            "violence",
+            "self-harm",
+            "drugs",
+            "alcohol",
+            "tobacco",
+            "gambling",
+            "profanity",
+            "hate",
+            "harassment",
+            "spoiler",
+            "porn",
+        ] {
+            tags.push(vec!["l", warning, "content-warning"]);
+        }
+        let labels = self_label_values(tags);
+
+        assert_eq!(labels.len(), 10);
+        assert_eq!(labels[0], "porn");
+        assert_eq!(labels[1], "violence");
+        assert_eq!(labels[9], "source-verified");
     }
 
     #[test]
