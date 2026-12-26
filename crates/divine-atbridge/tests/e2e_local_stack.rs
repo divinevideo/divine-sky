@@ -274,6 +274,68 @@ fn e2e_local_stack_defines_required_services_and_healthchecks() {
     );
 }
 
+#[test]
+fn e2e_local_stack_bridge_command_runs_the_service_binary() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("crate should live under repo root");
+    let compose = fs::read_to_string(repo_root.join("config/docker-compose.yml"))
+        .expect("config/docker-compose.yml should exist");
+    let compose = yaml_rust2::YamlLoader::load_from_str(&compose)
+        .expect("config/docker-compose.yml should be valid YAML")
+        .remove(0);
+    let command: Vec<&str> = compose["services"]["bridge"]["command"]
+        .as_vec()
+        .expect("bridge service command should be an argument list")
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .expect("bridge command arguments should be strings")
+        })
+        .collect();
+    // A direct argument vector keeps the image's PATH. A login shell
+    // (`bash -lc`) re-reads /etc/profile, which drops /usr/local/cargo/bin.
+    assert_eq!(
+        command,
+        ["cargo", "run", "-p", "divine-atbridge"],
+        "bridge service should exec cargo directly, not through a login shell"
+    );
+
+    // `cargo run -p divine-atbridge` picks the package's `default-run` binary;
+    // without one, cargo refuses to choose between the package's binaries.
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .output()
+        .expect("cargo metadata should run");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata should emit JSON");
+    let package = metadata["packages"]
+        .as_array()
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|package| package["name"] == "divine-atbridge")
+        })
+        .expect("cargo metadata should list divine-atbridge");
+    assert_eq!(
+        package["default_run"], "divine-atbridge",
+        "`cargo run -p divine-atbridge` should run the bridge service binary"
+    );
+}
+
 #[tokio::test]
 async fn e2e_local_stack_scheduler_publishes_profiles_posts_and_deletes() {
     let _guard = test_db_lock().lock().unwrap();
