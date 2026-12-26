@@ -282,9 +282,24 @@ fn e2e_local_stack_bridge_command_runs_the_service_binary() {
         .expect("crate should live under repo root");
     let compose = fs::read_to_string(repo_root.join("config/docker-compose.yml"))
         .expect("config/docker-compose.yml should exist");
-    assert!(
-        compose.contains("cargo run -p divine-atbridge\""),
-        "bridge service should start the bridge with `cargo run -p divine-atbridge`"
+    let compose = yaml_rust2::YamlLoader::load_from_str(&compose)
+        .expect("config/docker-compose.yml should be valid YAML")
+        .remove(0);
+    let command: Vec<&str> = compose["services"]["bridge"]["command"]
+        .as_vec()
+        .expect("bridge service command should be an argument list")
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .expect("bridge command arguments should be strings")
+        })
+        .collect();
+    // A direct argument vector keeps the image's PATH. A login shell
+    // (`bash -lc`) re-reads /etc/profile, which drops /usr/local/cargo/bin.
+    assert_eq!(
+        command,
+        ["cargo", "run", "-p", "divine-atbridge"],
+        "bridge service should exec cargo directly, not through a login shell"
     );
 
     // `cargo run -p divine-atbridge` picks the package's `default-run` binary;
