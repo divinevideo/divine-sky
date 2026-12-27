@@ -55,8 +55,16 @@ impl FeedStore for FakeFeedStore {
 }
 
 #[tokio::test]
-async fn feed_skeleton_describes_latest_and_trending_feeds() {
-    let app = app_with_store(FakeFeedStore::new(vec![], vec![]));
+async fn feed_skeleton_describes_latest_and_trending_feeds_with_publisher_did() {
+    let app = app_with_config(
+        FakeFeedStore::new(vec![], vec![]),
+        FeedConfig::with_publisher(
+            "did:web:feed.divine.video",
+            Some("did:plc:publisher123".to_string()),
+            None,
+        ),
+        None,
+    );
 
     let response = app
         .oneshot(
@@ -69,6 +77,19 @@ async fn feed_skeleton_describes_latest_and_trending_feeds() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["did"], "did:web:feed.divine.video");
+    assert_eq!(
+        json["feeds"][0]["uri"],
+        "at://did:plc:publisher123/app.bsky.feed.generator/latest"
+    );
+    assert_eq!(
+        json["feeds"][1]["uri"],
+        "at://did:plc:publisher123/app.bsky.feed.generator/trending"
+    );
 }
 
 #[tokio::test]
@@ -87,7 +108,7 @@ async fn feedgen_health_endpoints_return_ok() {
 }
 
 #[tokio::test]
-async fn feedgen_root_page_surfaces_lab_docs_and_configured_did() {
+async fn feedgen_root_page_surfaces_lab_docs_and_escapes_configured_did() {
     let default_app = app_with_store(FakeFeedStore::new(vec![], vec![]));
     let response = default_app
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -104,7 +125,11 @@ async fn feedgen_root_page_surfaces_lab_docs_and_configured_did() {
 
     let prod_app = app_with_config(
         FakeFeedStore::new(vec![], vec![]),
-        FeedConfig::new("did:web:feed.divine.video", None),
+        FeedConfig::with_publisher(
+            "did:web:feed.divine.video",
+            Some("did:plc:pub\"<script>".to_string()),
+            None,
+        ),
         None,
     );
     let response = prod_app
@@ -115,7 +140,7 @@ async fn feedgen_root_page_surfaces_lab_docs_and_configured_did() {
         .await
         .unwrap();
     let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("at://did:web:feed.divine.video/app.bsky.feed.generator/latest"));
+    assert!(body.contains("at://did:plc:pub&quot;&lt;script&gt;/app.bsky.feed.generator/latest"));
 }
 
 #[tokio::test]
@@ -161,19 +186,21 @@ async fn feedgen_serves_did_json_for_did_web_and_404_for_placeholder() {
 }
 
 #[tokio::test]
-async fn feed_skeleton_latest_reads_indexed_posts() {
-    let app = app_with_store(FakeFeedStore::new(
-        vec![
+async fn feed_skeleton_latest_reads_indexed_posts_and_cursor() {
+    let app = app_with_store(FakeFeedStore {
+        latest: vec![
             "at://did:plc:ebt5msdpfavoklkap6gl54bm/app.bsky.feed.post/MA6mjTWZKEB".to_string(),
             "at://did:plc:ebt5msdpfavoklkap6gl54bm/app.bsky.feed.post/hFxlUuKIIqU".to_string(),
         ],
-        vec![],
-    ));
+        trending: vec![],
+        cursor: Some("1735200000000000::at://did:plc:x/app.bsky.feed.post/hFxlUuKIIqU".to_string()),
+        fail: false,
+    });
 
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/xrpc/app.bsky.feed.getFeedSkeleton?feed=at://did:plc:divine.feed/app.bsky.feed.generator/latest")
+                .uri("/xrpc/app.bsky.feed.getFeedSkeleton?feed=at://did:plc:divine.feed/app.bsky.feed.generator/latest&limit=0&cursor=")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -190,6 +217,10 @@ async fn feed_skeleton_latest_reads_indexed_posts() {
     assert_eq!(
         first_post,
         "at://did:plc:ebt5msdpfavoklkap6gl54bm/app.bsky.feed.post/MA6mjTWZKEB"
+    );
+    assert_eq!(
+        json["cursor"].as_str(),
+        Some("1735200000000000::at://did:plc:x/app.bsky.feed.post/hFxlUuKIIqU")
     );
 }
 
@@ -228,8 +259,25 @@ async fn feed_skeleton_trending_reads_indexed_posts() {
 }
 
 #[tokio::test]
-async fn feed_skeleton_maps_unknown_feed_invalid_cursor_and_store_errors() {
+async fn feed_skeleton_maps_query_unknown_feed_invalid_cursor_and_store_errors() {
     let app = app_with_store(FakeFeedStore::new(vec![], vec![]));
+
+    let missing_feed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/xrpc/app.bsky.feed.getFeedSkeleton")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_feed.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(missing_feed.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"], "InvalidRequest");
 
     let unknown = app
         .clone()
@@ -249,9 +297,10 @@ async fn feed_skeleton_maps_unknown_feed_invalid_cursor_and_store_errors() {
     assert_eq!(json["error"], "UnknownFeed");
 
     let bad_cursor = app
+        .clone()
         .oneshot(
             Request::builder()
-                .uri("/xrpc/app.bsky.feed.getFeedSkeleton?feed=at://did:plc:divine.feed/app.bsky.feed.generator/latest&cursor=bad")
+                .uri("/xrpc/app.bsky.feed.getFeedSkeleton?feed=at://did:plc:divine.feed/app.bsky.feed.generator/latest&cursor=-500000000000000000::at://did:plc:x/app.bsky.feed.post/1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -259,6 +308,22 @@ async fn feed_skeleton_maps_unknown_feed_invalid_cursor_and_store_errors() {
         .unwrap();
     assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
     let body = axum::body::to_bytes(bad_cursor.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"], "InvalidRequest");
+
+    let nul_cursor = app
+        .oneshot(
+            Request::builder()
+                .uri("/xrpc/app.bsky.feed.getFeedSkeleton?feed=at://did:plc:divine.feed/app.bsky.feed.generator/latest&cursor=1735200000000000::at://foo%00bar")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nul_cursor.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(nul_cursor.into_body(), usize::MAX)
         .await
         .unwrap();
     let json: Value = serde_json::from_slice(&body).unwrap();
@@ -288,7 +353,7 @@ async fn feed_skeleton_maps_unknown_feed_invalid_cursor_and_store_errors() {
 }
 
 #[tokio::test]
-async fn feedgen_allows_configured_viewer_origin_and_ignores_invalid_origin() {
+async fn feedgen_allows_configured_viewer_origin_and_ignores_blank_or_invalid_origin() {
     let app = app_with_store_and_viewer_origin(
         FakeFeedStore::new(
             vec![
@@ -317,20 +382,26 @@ async fn feedgen_allows_configured_viewer_origin_and_ignores_invalid_origin() {
         Some(&header::HeaderValue::from_static("http://127.0.0.1:4173"))
     );
 
-    // Invalid header value falls back to permissive CORS instead of panicking.
-    let fallback_app = app_with_store_and_viewer_origin(
-        FakeFeedStore::new(vec![], vec![]),
-        Some("http://bad\r\norigin".to_string()),
-    );
-    let response = fallback_app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    for fallback_origin in ["   ", "http://bad\r\norigin"] {
+        let fallback_app = app_with_store_and_viewer_origin(
+            FakeFeedStore::new(vec![], vec![]),
+            Some(fallback_origin.to_string()),
+        );
+        let response = fallback_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/health")
+                    .header(header::ORIGIN, "https://example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&header::HeaderValue::from_static("*"))
+        );
+    }
 }

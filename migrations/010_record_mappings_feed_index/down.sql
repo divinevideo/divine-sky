@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idx_record_mappings_published_feed_posts;

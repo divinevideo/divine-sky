@@ -5,6 +5,7 @@ pub use skeleton::{
 
 use std::sync::Arc;
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::Query;
 use axum::http::HeaderValue;
 use axum::response::Html;
@@ -33,6 +34,14 @@ struct AppState {
     config: Arc<FeedConfig>,
 }
 
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 async fn describe_feed_generator(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> Json<skeleton::DescribeFeedGeneratorResponse> {
@@ -51,8 +60,17 @@ async fn did_document(
 
 async fn get_feed_skeleton(
     axum::extract::State(state): axum::extract::State<AppState>,
-    Query(query): Query<FeedQuery>,
+    query: Result<Query<FeedQuery>, QueryRejection>,
 ) -> Result<Json<skeleton::FeedSkeletonResponse>, (StatusCode, Json<XrpcErrorBody>)> {
+    let Query(query) = query.map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(XrpcErrorBody {
+                error: "InvalidRequest",
+                message: err.body_text(),
+            }),
+        )
+    })?;
     let limit = query.limit.unwrap_or(25);
     match skeleton::feed_skeleton(
         state.store.as_ref(),
@@ -94,7 +112,8 @@ async fn get_feed_skeleton(
 const ROOT_HTML: &str = include_str!("root_page.html");
 
 async fn root_info(axum::extract::State(state): axum::extract::State<AppState>) -> Html<String> {
-    Html(ROOT_HTML.replace(skeleton::DEFAULT_FEED_DID, &state.config.feed_did))
+    let escaped_did = html_escape(&state.config.publisher_did);
+    Html(ROOT_HTML.replace(skeleton::DEFAULT_FEED_DID, &escaped_did))
 }
 
 async fn health() -> StatusCode {
@@ -131,7 +150,11 @@ pub fn app_with_config<S>(store: S, config: FeedConfig, viewer_origin: Option<St
 where
     S: skeleton::FeedStore + 'static,
 {
-    let cors = match viewer_origin.as_deref() {
+    let cors = match viewer_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
         Some(raw) => match raw.parse::<HeaderValue>() {
             Ok(origin) => CorsLayer::very_permissive().allow_origin([origin]),
             Err(err) => {

@@ -11,10 +11,31 @@ use std::sync::Arc;
 
 pub const DEFAULT_FEED_DID: &str = "did:plc:divine.feed";
 const MAX_FEED_LIMIT: usize = 100;
+// Postgres TIMESTAMPTZ-safe range covering 1970-01-01T00:00:00Z through 9999-12-31T23:59:59.999999Z.
+const MIN_CURSOR_MICROS: i64 = 0;
+const MAX_CURSOR_MICROS: i64 = 253_402_300_799_999_999;
+
+fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn derive_did_web_endpoint(did: &str) -> Option<String> {
+    let host = did.strip_prefix("did:web:")?;
+    if host.is_empty()
+        || host.contains(':')
+        || host.contains('/')
+        || host.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(format!("https://{host}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedConfig {
     pub feed_did: String,
+    pub publisher_did: String,
     pub service_endpoint: Option<String>,
 }
 
@@ -26,41 +47,49 @@ impl Default for FeedConfig {
 
 impl FeedConfig {
     pub fn new(feed_did: impl Into<String>, service_endpoint: Option<String>) -> Self {
-        let feed_did = feed_did.into();
-        let service_endpoint = service_endpoint.or_else(|| {
-            feed_did
-                .strip_prefix("did:web:")
-                .filter(|host| !host.is_empty())
-                .map(|host| format!("https://{host}"))
-        });
+        Self::with_publisher(feed_did, None, service_endpoint)
+    }
+
+    pub fn with_publisher(
+        feed_did: impl Into<String>,
+        publisher_did: Option<String>,
+        service_endpoint: Option<String>,
+    ) -> Self {
+        let feed_did = non_empty_trimmed(Some(feed_did.into()))
+            .unwrap_or_else(|| DEFAULT_FEED_DID.to_string());
+        let publisher_did = non_empty_trimmed(publisher_did).unwrap_or_else(|| feed_did.clone());
+        let service_endpoint = non_empty_trimmed(service_endpoint)
+            .map(|value| value.trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| derive_did_web_endpoint(&feed_did));
         Self {
             feed_did,
+            publisher_did,
             service_endpoint,
         }
     }
 
     pub fn from_env() -> Self {
-        let feed_did = std::env::var("FEED_DID")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+        let feed_did = non_empty_trimmed(std::env::var("FEED_DID").ok())
             .unwrap_or_else(|| DEFAULT_FEED_DID.to_string());
-        let service_endpoint = std::env::var("FEED_SERVICE_ENDPOINT")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        Self::new(feed_did, service_endpoint)
+        let publisher_did = std::env::var("FEED_PUBLISHER_DID").ok();
+        let service_endpoint = std::env::var("FEED_SERVICE_ENDPOINT").ok();
+        Self::with_publisher(feed_did, publisher_did, service_endpoint)
     }
 
     pub fn latest_uri(&self) -> String {
-        format!("at://{}/app.bsky.feed.generator/latest", self.feed_did)
+        format!("at://{}/app.bsky.feed.generator/latest", self.publisher_did)
     }
 
     pub fn trending_uri(&self) -> String {
-        format!("at://{}/app.bsky.feed.generator/trending", self.feed_did)
+        format!(
+            "at://{}/app.bsky.feed.generator/trending",
+            self.publisher_did
+        )
     }
 
     pub fn did_document(&self) -> Option<Value> {
+        derive_did_web_endpoint(&self.feed_did)?;
         let endpoint = self.service_endpoint.as_deref()?;
         Some(json!({
             "@context": ["https://www.w3.org/ns/did/v1"],
@@ -85,8 +114,15 @@ pub enum FeedSource {
 impl FeedSource {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
+            None | Some("") | Some("record_mappings") => Self::RecordMappings,
             Some("appview_posts") => Self::AppviewPosts,
-            _ => Self::RecordMappings,
+            Some(other) => {
+                tracing::warn!(
+                    feed_source = %other,
+                    "unrecognized FEED_SOURCE value; falling back to record_mappings"
+                );
+                Self::RecordMappings
+            }
         }
     }
 
@@ -114,11 +150,19 @@ impl FeedCursor {
         let micros = ts_part
             .parse::<i64>()
             .map_err(|_| FeedError::InvalidCursor("timestamp must be an integer".to_string()))?;
-        let created_at = DateTime::from_timestamp_micros(micros)
-            .ok_or_else(|| FeedError::InvalidCursor("timestamp out of range".to_string()))?;
-        if uri_part.is_empty() {
+        if !(MIN_CURSOR_MICROS..=MAX_CURSOR_MICROS).contains(&micros) {
             return Err(FeedError::InvalidCursor(
-                "cursor URI must not be empty".to_string(),
+                "timestamp out of range".to_string(),
+            ));
+        }
+        let created_at =
+            DateTime::from_timestamp_micros(micros).expect("bounds-checked timestamp is valid");
+        if !uri_part.starts_with("at://")
+            || uri_part.len() <= "at://".len()
+            || uri_part.chars().any(char::is_control)
+        {
+            return Err(FeedError::InvalidCursor(
+                "cursor URI must be a valid at:// URI".to_string(),
             ));
         }
         Ok(Self {
@@ -204,9 +248,10 @@ impl DbFeedStore {
         limit: usize,
         cursor: Option<&FeedCursor>,
     ) -> Result<FeedPage> {
+        let clamped_limit = limit.clamp(1, MAX_FEED_LIMIT);
         let pool = self.pool.clone();
         let cursor_owned = cursor.cloned();
-        let fetch_limit = (limit as i64) + 1;
+        let fetch_limit = (clamped_limit as i64) + 1;
         let mut rows = tokio::task::spawn_blocking(move || {
             let mut conn = pool.get()?;
             let cursor_ref = cursor_owned
@@ -216,9 +261,9 @@ impl DbFeedStore {
         })
         .await??;
 
-        let has_more = rows.len() > limit;
+        let has_more = rows.len() > clamped_limit;
         if has_more {
-            rows.truncate(limit);
+            rows.truncate(clamped_limit);
         }
         let next_cursor = if has_more {
             rows.last().map(|(uri, created_at)| {
@@ -239,13 +284,14 @@ impl DbFeedStore {
     }
 
     async fn query_appview_posts(&self, limit: usize, trending: bool) -> Result<FeedPage> {
+        let clamped_limit = limit.clamp(1, MAX_FEED_LIMIT);
         let pool = self.pool.clone();
         let posts = tokio::task::spawn_blocking(move || {
             let mut conn = pool.get()?;
             let rows = if trending {
-                list_trending_appview_posts(&mut conn, limit as i64)?
+                list_trending_appview_posts(&mut conn, clamped_limit as i64)?
             } else {
-                list_latest_appview_posts(&mut conn, limit as i64)?
+                list_latest_appview_posts(&mut conn, clamped_limit as i64)?
             };
             Ok::<Vec<String>, anyhow::Error>(rows.into_iter().map(|post| post.uri).collect())
         })
@@ -299,24 +345,30 @@ pub async fn feed_skeleton(
     limit: usize,
     cursor: Option<&str>,
 ) -> std::result::Result<FeedSkeletonResponse, FeedError> {
+    let is_trending = if feed == config.latest_uri() {
+        false
+    } else if feed == config.trending_uri() {
+        true
+    } else {
+        return Err(FeedError::UnknownFeed(feed.to_string()));
+    };
+
     let parsed_cursor = match cursor.filter(|value| !value.is_empty()) {
         Some(raw) => Some(FeedCursor::parse(raw)?),
         None => None,
     };
     let clamped_limit = limit.clamp(1, MAX_FEED_LIMIT);
 
-    let page = if feed == config.latest_uri() {
-        store
-            .latest_posts(clamped_limit, parsed_cursor.as_ref())
-            .await
-            .map_err(FeedError::Store)?
-    } else if feed == config.trending_uri() {
+    let page = if is_trending {
         store
             .trending_posts(clamped_limit, parsed_cursor.as_ref())
             .await
             .map_err(FeedError::Store)?
     } else {
-        return Err(FeedError::UnknownFeed(feed.to_string()));
+        store
+            .latest_posts(clamped_limit, parsed_cursor.as_ref())
+            .await
+            .map_err(FeedError::Store)?
     };
 
     Ok(FeedSkeletonResponse {
@@ -382,8 +434,9 @@ mod tests {
     }
 
     #[test]
-    fn feed_config_derives_service_endpoint_for_did_web() {
+    fn feed_config_derives_service_endpoint_and_validates_did_web() {
         let config = FeedConfig::new("did:web:feed.divine.video", None);
+        assert_eq!(config.publisher_did, "did:web:feed.divine.video");
         assert_eq!(
             config.service_endpoint.as_deref(),
             Some("https://feed.divine.video")
@@ -396,32 +449,54 @@ mod tests {
             doc["service"][0]["serviceEndpoint"],
             "https://feed.divine.video"
         );
-    }
 
-    #[test]
-    fn feed_config_omits_did_document_for_non_web_did_without_endpoint() {
-        let config = FeedConfig::default();
-        assert!(config.did_document().is_none());
+        // Explicit endpoint trims whitespace and trailing slash, while non-root or non-did:web
+        // DIDs never publish a /.well-known/did.json document.
+        let with_publisher = FeedConfig::with_publisher(
+            "did:web:feed.divine.video",
+            Some("did:plc:publisher123".to_string()),
+            Some(" https://feed.divine.video/ ".to_string()),
+        );
+        assert_eq!(
+            with_publisher.latest_uri(),
+            "at://did:plc:publisher123/app.bsky.feed.generator/latest"
+        );
+        assert_eq!(
+            with_publisher.service_endpoint.as_deref(),
+            Some("https://feed.divine.video")
+        );
+
+        let path_did_web = FeedConfig::new("did:web:feed.divine.video:nested", None);
+        assert!(path_did_web.did_document().is_none());
+
+        let plc_with_endpoint =
+            FeedConfig::new("did:plc:abc", Some("https://feed.divine.video".to_string()));
+        assert!(plc_with_endpoint.did_document().is_none());
     }
 
     #[test]
     fn feed_config_reads_env_and_defaults() {
         let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("FEED_DID");
+        std::env::remove_var("FEED_PUBLISHER_DID");
         std::env::remove_var("FEED_SERVICE_ENDPOINT");
         let default_cfg = FeedConfig::from_env();
         assert_eq!(default_cfg.feed_did, DEFAULT_FEED_DID);
+        assert_eq!(default_cfg.publisher_did, DEFAULT_FEED_DID);
         assert!(default_cfg.service_endpoint.is_none());
 
         std::env::set_var("FEED_DID", " did:web:feed.divine.video ");
-        std::env::set_var("FEED_SERVICE_ENDPOINT", " https://feed.divine.video ");
+        std::env::set_var("FEED_PUBLISHER_DID", " did:plc:divinepublisher ");
+        std::env::set_var("FEED_SERVICE_ENDPOINT", " https://feed.divine.video/ ");
         let env_cfg = FeedConfig::from_env();
         assert_eq!(env_cfg.feed_did, "did:web:feed.divine.video");
+        assert_eq!(env_cfg.publisher_did, "did:plc:divinepublisher");
         assert_eq!(
             env_cfg.service_endpoint.as_deref(),
             Some("https://feed.divine.video")
         );
         std::env::remove_var("FEED_DID");
+        std::env::remove_var("FEED_PUBLISHER_DID");
         std::env::remove_var("FEED_SERVICE_ENDPOINT");
     }
 
@@ -429,6 +504,7 @@ mod tests {
     fn feed_source_parses_env_values() {
         let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(FeedSource::parse(None), FeedSource::RecordMappings);
+        assert_eq!(FeedSource::parse(Some("")), FeedSource::RecordMappings);
         assert_eq!(
             FeedSource::parse(Some("record_mappings")),
             FeedSource::RecordMappings
@@ -436,6 +512,10 @@ mod tests {
         assert_eq!(
             FeedSource::parse(Some("appview_posts")),
             FeedSource::AppviewPosts
+        );
+        assert_eq!(
+            FeedSource::parse(Some("unexpected_source")),
+            FeedSource::RecordMappings
         );
         std::env::set_var("FEED_SOURCE", "appview_posts");
         assert_eq!(FeedSource::from_env(), FeedSource::AppviewPosts);
@@ -453,36 +533,32 @@ mod tests {
         let encoded = cursor.encode();
         assert_eq!(FeedCursor::parse(&encoded).unwrap(), cursor);
 
-        assert!(matches!(
-            FeedCursor::parse("no-delimiter"),
-            Err(FeedError::InvalidCursor(_))
-        ));
-        assert!(matches!(
-            FeedCursor::parse("notanint::at://did:plc:abc/app.bsky.feed.post/1"),
-            Err(FeedError::InvalidCursor(_))
-        ));
-        assert!(matches!(
-            FeedCursor::parse(&format!(
-                "{}::at://did:plc:abc/app.bsky.feed.post/1",
-                i64::MAX
-            )),
-            Err(FeedError::InvalidCursor(_))
-        ));
-        assert!(matches!(
-            FeedCursor::parse("1735200000123456::"),
-            Err(FeedError::InvalidCursor(_))
-        ));
+        for invalid in [
+            "no-delimiter",
+            "notanint::at://did:plc:abc/app.bsky.feed.post/1",
+            "-1::at://did:plc:abc/app.bsky.feed.post/1",
+            "9223372036854775807::at://did:plc:abc/app.bsky.feed.post/1",
+            "1735200000123456::",
+            "1735200000123456::https://example.com/not-at-uri",
+            "1735200000123456::at://",
+            "1735200000123456::at://did:plc:abc/app.bsky.feed.post/bad\0nul",
+        ] {
+            assert!(
+                matches!(FeedCursor::parse(invalid), Err(FeedError::InvalidCursor(_))),
+                "expected InvalidCursor for {invalid:?}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn feed_skeleton_rejects_unknown_feed_uri() {
+    async fn feed_skeleton_rejects_unknown_feed_before_cursor_validation() {
         let config = FeedConfig::default();
         let error = feed_skeleton(
             &StubFeedStore { fail: false },
             &config,
             "at://did:plc:divine.feed/unknown",
             10,
-            None,
+            Some("bad-cursor"),
         )
         .await
         .expect_err("unknown feed should fail");

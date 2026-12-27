@@ -42,6 +42,10 @@ fn reset_bridge_tables(database_url: &str) {
         &mut conn,
         include_str!("../../../migrations/001_bridge_tables/up.sql"),
     );
+    execute_batch(
+        &mut conn,
+        include_str!("../../../migrations/010_record_mappings_feed_index/up.sql"),
+    );
     diesel::sql_query("TRUNCATE TABLE record_mappings, account_links CASCADE")
         .execute(&mut conn)
         .expect("bridge tables should truncate");
@@ -109,6 +113,16 @@ fn seed_record_mappings(database_url: &str) {
                 'cid-del',
                 'deleted',
                 '2026-08-09T13:00:00Z'
+            ),
+            (
+                'evt-taken-down',
+                'did:plc:feedgen',
+                'app.bsky.feed.post',
+                'taken-down',
+                'at://did:plc:feedgen/app.bsky.feed.post/taken-down',
+                'cid-td',
+                'taken_down',
+                '2026-08-09T13:30:00Z'
             ),
             (
                 'evt-profile',
@@ -219,9 +233,9 @@ async fn db_feed_store_paginates_published_record_mappings() {
         .expect("single-item page should load");
     let tie_cursor = FeedCursor::parse(tie_page.cursor.as_deref().unwrap()).unwrap();
     let after_tie = store
-        .latest_posts(10, Some(&tie_cursor))
+        .latest_posts(usize::MAX, Some(&tie_cursor))
         .await
-        .expect("after-tie page should load");
+        .expect("after-tie page should clamp limit and load");
     assert_eq!(
         after_tie.posts,
         vec![
@@ -271,9 +285,9 @@ async fn db_feed_store_appview_source_lists_latest_and_trending_posts() {
     assert!(latest.cursor.is_none());
 
     let trending = store
-        .trending_posts(10, None)
+        .trending_posts(usize::MAX, None)
         .await
-        .expect("trending posts should load");
+        .expect("trending posts should clamp limit and load");
     assert_eq!(
         trending.posts,
         vec![
@@ -294,6 +308,7 @@ async fn app_boots_from_env_and_serves_health() {
     reset_bridge_tables(&database_url);
     std::env::set_var("DATABASE_URL", &database_url);
     std::env::remove_var("FEED_DID");
+    std::env::remove_var("FEED_PUBLISHER_DID");
     std::env::remove_var("FEED_SERVICE_ENDPOINT");
     std::env::remove_var("FEED_SOURCE");
     std::env::remove_var("VIEWER_ORIGIN");

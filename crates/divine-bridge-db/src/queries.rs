@@ -642,13 +642,13 @@ pub fn list_published_feed_posts(
         .into_boxed();
 
     if let Some((before_created_at, before_uri)) = cursor {
-        query = query.filter(
-            record_mappings::created_at
-                .lt(before_created_at)
-                .or(record_mappings::created_at
-                    .eq(before_created_at)
-                    .and(record_mappings::at_uri.lt(before_uri))),
-        );
+        query = query
+            .filter(record_mappings::created_at.le(before_created_at))
+            .filter(
+                record_mappings::created_at
+                    .lt(before_created_at)
+                    .or(record_mappings::at_uri.lt(before_uri)),
+            );
     }
 
     let rows = query

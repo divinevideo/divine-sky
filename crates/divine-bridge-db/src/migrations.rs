@@ -67,6 +67,10 @@ const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "009_publish_job_ineligible_state",
         up_sql: include_str!("../../../migrations/009_publish_job_ineligible_state/up.sql"),
     },
+    EmbeddedMigration {
+        name: "010_record_mappings_feed_index",
+        up_sql: include_str!("../../../migrations/010_record_mappings_feed_index/up.sql"),
+    },
 ];
 
 /// Apply all bridge-owned migrations to `database_url` on startup.
@@ -180,7 +184,8 @@ mod tests {
         )
         .unwrap();
 
-        // Fresh DB: full run creates everything, including the 004 scheduler columns.
+        // Fresh DB: full run creates everything, including the 004 scheduler columns
+        // and the 010 feedgen partial index.
         run_pending_migrations_on(&mut conn).expect("fresh migration run should succeed");
         assert!(column_exists(&mut conn, "publish_jobs", "nostr_pubkey"));
         assert!(column_exists(&mut conn, "publish_jobs", "reserved_rkey"));
@@ -191,6 +196,16 @@ mod tests {
             "account_links",
             "publish_backfill_state"
         ));
+        let feed_index_count = diesel::sql_query(
+            "SELECT COUNT(*) AS count FROM pg_indexes \
+             WHERE schemaname = current_schema() \
+               AND tablename = 'record_mappings' \
+               AND indexname = 'idx_record_mappings_published_feed_posts'",
+        )
+        .get_result::<CountRow>(&mut conn)
+        .unwrap()
+        .count;
+        assert_eq!(feed_index_count, 1);
 
         // Already-migrated DB: a second run must be a no-op, not an error.
         run_pending_migrations_on(&mut conn).expect("re-running migrations should be idempotent");
