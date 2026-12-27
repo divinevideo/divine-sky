@@ -126,7 +126,7 @@ services:
       retries: 5
 
   bridge:
-    image: rust:1.82-bookworm
+    image: rust:1.100-bookworm
     restart: unless-stopped
     working_dir: /workspace
     depends_on:
@@ -154,7 +154,7 @@ services:
       ATPROTO_PROVISIONING_TOKEN: local-provisioning-token
     volumes:
       - ..:/workspace
-    command: ["bash", "-lc", "cargo run -p divine-atbridge"]
+    command: ["cargo", "run", "-p", "divine-atbridge"]
     healthcheck:
       test: ["CMD-SHELL", "bash -lc 'exec 3<>/dev/tcp/pds/2583 && exec 4<>/dev/tcp/mock-relay/8765'"]
       interval: 10s

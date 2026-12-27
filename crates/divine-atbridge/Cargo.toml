@@ -2,6 +2,7 @@
 name = "divine-atbridge"
 version = "0.1.0"
 edition = "2021"
+default-run = "divine-atbridge"
 
 [[bin]]
 name = "divine-atbridge"
@@ -43,3 +44,4 @@ secp256k1 = { version = "0.29", features = ["global-context", "hashes", "rand-st
 tokio = { version = "1", features = ["full", "test-util"] }
 mockito = "1"
 tower = { version = "0.5", features = ["util"] }
+yaml-rust2 = "0.13"
