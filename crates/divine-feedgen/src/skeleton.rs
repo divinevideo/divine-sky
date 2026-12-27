@@ -25,6 +25,9 @@ fn derive_did_web_endpoint(did: &str) -> Option<String> {
     if host.is_empty()
         || host.contains(':')
         || host.contains('/')
+        || host.contains('?')
+        || host.contains('#')
+        || host.contains('@')
         || host.chars().any(char::is_whitespace)
     {
         return None;
@@ -70,8 +73,7 @@ impl FeedConfig {
     }
 
     pub fn from_env() -> Self {
-        let feed_did = non_empty_trimmed(std::env::var("FEED_DID").ok())
-            .unwrap_or_else(|| DEFAULT_FEED_DID.to_string());
+        let feed_did = std::env::var("FEED_DID").unwrap_or_default();
         let publisher_did = std::env::var("FEED_PUBLISHER_DID").ok();
         let service_endpoint = std::env::var("FEED_SERVICE_ENDPOINT").ok();
         Self::with_publisher(feed_did, publisher_did, service_endpoint)
@@ -428,14 +430,18 @@ mod tests {
         }
     }
 
-    fn env_lock() -> &'static Mutex<()> {
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .expect("env lock")
     }
 
     #[test]
     fn feed_config_derives_service_endpoint_and_validates_did_web() {
         let config = FeedConfig::new("did:web:feed.divine.video", None);
+        assert_eq!(config.clone(), config);
+        assert!(format!("{config:?}").contains("did:web:feed.divine.video"));
         assert_eq!(config.publisher_did, "did:web:feed.divine.video");
         assert_eq!(
             config.service_endpoint.as_deref(),
@@ -449,6 +455,9 @@ mod tests {
             doc["service"][0]["serviceEndpoint"],
             "https://feed.divine.video"
         );
+
+        let blank_cfg = FeedConfig::new("   ", None);
+        assert_eq!(blank_cfg, FeedConfig::default());
 
         // Explicit endpoint trims whitespace and trailing slash, while non-root or non-did:web
         // DIDs never publish a /.well-known/did.json document.
@@ -476,7 +485,7 @@ mod tests {
 
     #[test]
     fn feed_config_reads_env_and_defaults() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_env();
         std::env::remove_var("FEED_DID");
         std::env::remove_var("FEED_PUBLISHER_DID");
         std::env::remove_var("FEED_SERVICE_ENDPOINT");
@@ -502,7 +511,7 @@ mod tests {
 
     #[test]
     fn feed_source_parses_env_values() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_env();
         assert_eq!(FeedSource::parse(None), FeedSource::RecordMappings);
         assert_eq!(FeedSource::parse(Some("")), FeedSource::RecordMappings);
         assert_eq!(
@@ -517,6 +526,7 @@ mod tests {
             FeedSource::parse(Some("unexpected_source")),
             FeedSource::RecordMappings
         );
+        assert!(format!("{:?}", FeedSource::RecordMappings).contains("RecordMappings"));
         std::env::set_var("FEED_SOURCE", "appview_posts");
         assert_eq!(FeedSource::from_env(), FeedSource::AppviewPosts);
         std::env::remove_var("FEED_SOURCE");
@@ -530,6 +540,14 @@ mod tests {
             created_at: ts,
             uri: "at://did:plc:abc/app.bsky.feed.post/123".to_string(),
         };
+        assert_eq!(cursor.clone(), cursor);
+        assert!(format!("{cursor:?}").contains("at://did:plc:abc"));
+        let page = FeedPage {
+            posts: vec![cursor.uri.clone()],
+            cursor: Some(cursor.encode()),
+        };
+        assert_eq!(page.clone(), page);
+        assert!(format!("{page:?}").contains("at://did:plc:abc"));
         let encoded = cursor.encode();
         assert_eq!(FeedCursor::parse(&encoded).unwrap(), cursor);
 
@@ -543,10 +561,9 @@ mod tests {
             "1735200000123456::at://",
             "1735200000123456::at://did:plc:abc/app.bsky.feed.post/bad\0nul",
         ] {
-            assert!(
-                matches!(FeedCursor::parse(invalid), Err(FeedError::InvalidCursor(_))),
-                "expected InvalidCursor for {invalid:?}"
-            );
+            let err = FeedCursor::parse(invalid).expect_err("invalid cursor should fail");
+            assert!(matches!(err, FeedError::InvalidCursor(_)));
+            assert!(format!("{err:?}").contains("InvalidCursor"));
         }
     }
 
@@ -629,7 +646,7 @@ mod tests {
 
     #[test]
     fn db_feed_store_from_env_requires_database_url() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_env();
         std::env::remove_var("DATABASE_URL");
         let panicked = std::panic::catch_unwind(DbFeedStore::from_env).is_err();
         assert!(panicked);

@@ -15,14 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tower_http::cors::CorsLayer;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct FeedQuery {
     feed: String,
     limit: Option<usize>,
     cursor: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct XrpcErrorBody {
     error: &'static str,
     message: String,
@@ -153,7 +153,7 @@ where
     let cors = match viewer_origin
         .as_deref()
         .map(str::trim)
-        .filter(|raw| !raw.is_empty())
+        .filter(|raw| !raw.is_empty() && *raw != "*")
     {
         Some(raw) => match raw.parse::<HeaderValue>() {
             Ok(origin) => CorsLayer::very_permissive().allow_origin([origin]),

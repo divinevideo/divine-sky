@@ -382,7 +382,7 @@ async fn feedgen_allows_configured_viewer_origin_and_ignores_blank_or_invalid_or
         Some(&header::HeaderValue::from_static("http://127.0.0.1:4173"))
     );
 
-    for fallback_origin in ["   ", "http://bad\r\norigin"] {
+    for fallback_origin in ["   ", "*", "http://bad\r\norigin"] {
         let fallback_app = app_with_store_and_viewer_origin(
             FakeFeedStore::new(vec![], vec![]),
             Some(fallback_origin.to_string()),
