@@ -1,21 +1,30 @@
 name: Docker
 
-# Publishes the four divine-sky service images to Artifact Registry.
-#
-# Why this exists: until now nothing in this repo built a container. All four
-# images were pushed by hand, which is why only divine-atbridge and
-# divine-handle-gateway ever reached containers-production, and why the
-# divine-labeler and divine-feedgen production Deployments have sat in
-# ImagePullBackOff against tags that were never published.
+# Publishes the four divine-sky service images to Artifact Registry and
+# dispatches image-deploy to divine-iac-coreconfig.
 #
 # Pushing requires divinevideo/divine-sky to be allow-listed by the Workload
 # Identity provider's attribute_condition in both environments — see
-# divine-iac-coreconfig#1457. Until that is applied, the push steps 403.
+# divine-iac-coreconfig#1457.
 #
-# This workflow publishes images only. It does not dispatch image-deploy:
-# that needs the CORECONFIG_DISPATCH_APP_ID / CORECONFIG_DISPATCH_APP_PRIVATE_KEY
-# secrets on this repo, which are not set yet. Manifest bumps stay manual PRs
-# against divine-iac-coreconfig until they are.
+# A push to main publishes all four images to both staging and production
+# registries, then dispatches staging (and production too while the repository
+# variable AUTO_DEPLOY_PRODUCTION is "true"). Manual workflow_dispatch runs
+# deploy staging by default, or staging and production when include_production
+# is true.
+#
+# Required GitHub Variables (repo-level):
+#   WORKLOAD_IDENTITY_PROVIDER_{STAGING,PRODUCTION}
+#   SERVICE_ACCOUNT_{STAGING,PRODUCTION}
+#   GCP_PROJECT_ID_{STAGING,PRODUCTION}
+#   AUTO_DEPLOY_PRODUCTION (optional; set to "true" to auto-deploy main to prod)
+#
+# Required GitHub Secrets (organization-level, shared with this repo):
+#   CORECONFIG_DISPATCH_APP_ID, CORECONFIG_DISPATCH_APP_PRIVATE_KEY
+#
+# Re-running an older main push run while AUTO_DEPLOY_PRODUCTION is "true" will
+# republish and redeploy that older commit to production. Use a fresh
+# workflow_dispatch if you want to control the exact target ref and environment.
 #
 # Production deploys must pin the immutable short-SHA tags in
 # divine-iac-coreconfig. This workflow intentionally does not publish latest,
@@ -37,9 +46,16 @@ on:
         description: Branch, tag, or SHA to publish (must be a commit on main)
         required: true
         default: main
+      include_production:
+        description: Also deploy production (default deploys staging only)
+        required: false
+        default: false
+        type: boolean
 
+# Serialize runs on main so an older push cannot finish after a newer one and
+# dispatch its older tag over it. Pull-request runs cancel superseded runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'push' && github.sha || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -185,4 +201,89 @@ jobs:
             printf -- '### %s published\n\n' "$IMAGE"
             printf -- '- **Tags:** `%s`\n' "$TAGS"
             printf -- '- **Registries:** containers-staging, containers-production\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-contract:
+    name: Test Deploy Scripts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test deploy payload contract
+        run: bash scripts/build-deploy-payload.sh --self-test
+
+      - name: Test Rust gate script
+        run: bash scripts/wait-for-rust-run.sh --self-test
+
+  deploy:
+    name: Trigger Deploy
+    runs-on: ubuntu-latest
+    needs: [resolve-ref, deploy-contract, docker]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.resolve-ref.result == 'success' && needs.deploy-contract.result == 'success' && needs.docker.result == 'success' }}
+    permissions:
+      contents: read
+    steps:
+      # Check out the ref this workflow was loaded from, which owns the
+      # payload builder, not an arbitrary workflow_dispatch inputs.ref.
+      - uses: actions/checkout@v4
+
+      - name: Prepare deploy payload
+        id: deploy-payload
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INCLUDE_PRODUCTION_INPUT: ${{ inputs.include_production }}
+          AUTO_DEPLOY_PRODUCTION: ${{ vars.AUTO_DEPLOY_PRODUCTION }}
+          TARGET_SHA: ${{ needs.resolve-ref.outputs.target-sha }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          payload="$(bash scripts/build-deploy-payload.sh \
+            "$EVENT_NAME" \
+            "$REF" \
+            "$INCLUDE_PRODUCTION_INPUT" \
+            "$TARGET_SHA" \
+            "$GITHUB_REPOSITORY" \
+            "$REF_NAME")"
+          echo "payload=${payload}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CORECONFIG_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.CORECONFIG_DISPATCH_APP_PRIVATE_KEY }}
+          owner: divinevideo
+          repositories: divine-iac-coreconfig
+
+      - name: Trigger image deploy
+        env:
+          DISPATCH_PAYLOAD: ${{ steps.deploy-payload.outputs.payload }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          if ! jq -e '
+            if (.client_payload.environments | index("production")) != null then
+              .client_payload.auto_promote == true
+            else
+              true
+            end
+          ' >/dev/null <<<"$DISPATCH_PAYLOAD"; then
+            echo "::error::Production deployment payload requires auto_promote: true"
+            exit 1
+          fi
+
+          gh api repos/divinevideo/divine-iac-coreconfig/dispatches \
+            --input - <<<"$DISPATCH_PAYLOAD"
+
+          {
+            echo "## Deploy Dispatched"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Application | divine-sky |"
+            echo "| Image Tag | \`$(jq -r '.client_payload.images[0].tag' <<<"$DISPATCH_PAYLOAD")\` |"
+            echo "| Images | $(jq -r '[.client_payload.images[].name] | join(", ")' <<<"$DISPATCH_PAYLOAD") |"
+            echo "| Environments | $(jq -c '.client_payload.environments' <<<"$DISPATCH_PAYLOAD") |"
+            echo "| Auto-Promote | $(jq -r '.client_payload.auto_promote // false' <<<"$DISPATCH_PAYLOAD") |"
           } >> "$GITHUB_STEP_SUMMARY"
