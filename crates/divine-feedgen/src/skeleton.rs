@@ -119,10 +119,7 @@ impl FeedSource {
             None | Some("") | Some("record_mappings") => Self::RecordMappings,
             Some("appview_posts") => Self::AppviewPosts,
             Some(other) => {
-                tracing::warn!(
-                    feed_source = %other,
-                    "unrecognized FEED_SOURCE value; falling back to record_mappings"
-                );
+                tracing::warn!(feed_source = %other, "unknown FEED_SOURCE; defaulting");
                 Self::RecordMappings
             }
         }
@@ -522,10 +519,15 @@ mod tests {
             FeedSource::parse(Some("appview_posts")),
             FeedSource::AppviewPosts
         );
-        assert_eq!(
-            FeedSource::parse(Some("unexpected_source")),
-            FeedSource::RecordMappings
-        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(
+                FeedSource::parse(Some("unexpected_source")),
+                FeedSource::RecordMappings
+            );
+        });
         assert!(format!("{:?}", FeedSource::RecordMappings).contains("RecordMappings"));
         std::env::set_var("FEED_SOURCE", "appview_posts");
         assert_eq!(FeedSource::from_env(), FeedSource::AppviewPosts);
