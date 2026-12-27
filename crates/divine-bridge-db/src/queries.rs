@@ -629,6 +629,40 @@ pub fn update_record_mapping_status(
     Ok(result)
 }
 
+/// List published `app.bsky.feed.post` AT URIs from `record_mappings`, newest first,
+/// with optional keyset pagination `(created_at, at_uri)`.
+pub fn list_published_feed_posts(
+    conn: &mut PgConnection,
+    limit: i64,
+    cursor: Option<(DateTime<Utc>, &str)>,
+) -> Result<Vec<(String, DateTime<Utc>)>> {
+    let mut query = record_mappings::table
+        .filter(record_mappings::collection.eq("app.bsky.feed.post"))
+        .filter(record_mappings::status.eq("published"))
+        .into_boxed();
+
+    if let Some((before_created_at, before_uri)) = cursor {
+        query = query.filter(
+            record_mappings::created_at
+                .lt(before_created_at)
+                .or(record_mappings::created_at
+                    .eq(before_created_at)
+                    .and(record_mappings::at_uri.lt(before_uri))),
+        );
+    }
+
+    let rows = query
+        .order((
+            record_mappings::created_at.desc(),
+            record_mappings::at_uri.desc(),
+        ))
+        .limit(limit)
+        .select((record_mappings::at_uri, record_mappings::created_at))
+        .load::<(String, DateTime<Utc>)>(conn)?;
+
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // moderation_actions queries
 // ---------------------------------------------------------------------------

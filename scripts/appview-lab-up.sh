@@ -177,6 +177,7 @@ export DIVINE_PDS_URL
 export VIEWER_ORIGIN
 export VITE_APPVIEW_BASE_URL="http://${APPVIEW_BIND_ADDR}"
 export VITE_FEEDGEN_BASE_URL="http://${FEEDGEN_BIND_ADDR}"
+export FEED_SOURCE="appview_posts"
 
 env DATABASE_URL="$DATABASE_URL" DIVINE_PDS_URL="$DIVINE_PDS_URL" \
   cargo run -p divine-appview-indexer >"$runtime_dir/appview-indexer.log" 2>&1
